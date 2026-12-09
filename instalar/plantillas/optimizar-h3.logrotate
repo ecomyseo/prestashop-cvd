@@ -1,0 +1,12 @@
+# Generado por optimizar.sh (pieza h3).
+@LOG@/*.log {
+    weekly
+    rotate 4
+    compress
+    delaycompress
+    missingok
+    notifempty
+    postrotate
+        [ -s @PID@ ] && kill -USR1 "$(cat @PID@)" || true
+    endscript
+}

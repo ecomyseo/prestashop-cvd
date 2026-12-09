@@ -1,0 +1,12 @@
+[Unit]
+Description=Aviso del vigilante de cvd «@N@»: hay que rehacer los disparadores
+Documentation=file://@DOC@
+
+[Path]
+# El vigilante deja este fichero cuando una tabla de la tienda se queda sin vigilar (un módulo nuevo, una columna nueva).
+PathExists=@BANDERA@
+@GEO_PATH@
+Unit=cvd-disparadores-@N@.service
+
+[Install]
+WantedBy=multi-user.target

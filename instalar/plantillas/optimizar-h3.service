@@ -1,0 +1,22 @@
+# Generado por optimizar.sh (pieza h3).
+[Unit]
+Description=HTTP/3 (UDP 443) delante de la Nginx del sistema (optimizar.sh, pieza h3)
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=forking
+PIDFile=@PID@
+# El enchufe de la comprobación (curl --unix-socket) que haya dejado una parada brusca impediría arrancar.
+ExecStartPre=-/bin/rm -f @SOCK@
+ExecStartPre=@PREFIJO@/sbin/nginx -t -q -c @CONF@
+ExecStart=@PREFIJO@/sbin/nginx -c @CONF@
+ExecReload=@PREFIJO@/sbin/nginx -t -q -c @CONF@
+ExecReload=@PREFIJO@/sbin/nginx -c @CONF@ -s reload
+ExecStop=/bin/kill -s QUIT $MAINPID
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=16384
+
+[Install]
+WantedBy=multi-user.target

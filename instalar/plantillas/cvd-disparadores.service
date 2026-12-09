@@ -1,0 +1,14 @@
+[Unit]
+Description=Reparación de los disparadores de cvd «@N@» (la pide su vigilante)
+Documentation=file://@DOC@
+After=mariadb.service mysql.service
+
+[Service]
+# Como root: el usuario de MariaDB del vigilante solo lee y no puede crear disparadores. Pregunta antes al vigilante y,
+# solo si de verdad falta algo, rehace los disparadores y la huella de columnas.
+Type=oneshot
+# El aviso lo puede escribir el usuario de la tienda: con esto, el instalador pone freno a las repeticiones.
+Environment=CVD_REPARA_AUTO=1
+ExecStart=/bin/bash @INSTALADOR@/optimizar.sh reparar cvd --nombre=@N@ "--mariadb-defaults=@DEFAULTS@"
+Nice=10
+TimeoutStartSec=30min

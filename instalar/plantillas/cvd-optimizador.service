@@ -1,0 +1,29 @@
+[Unit]
+Description=Optimizador de páginas para el borde cvd, instancia @N@
+Documentation=file://@DOC@
+After=network.target nginx.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+@CLAVE_ENV@
+Environment=CVD_ORIGEN=@ORIGEN@
+Environment=CVD_BORDE=@BORDE@
+Environment=CVD_HOST=@HOST@
+Environment=CVD_ESCUCHA=@OPTIMIZADOR@
+Environment=CVD_OPT_IMAGEN=@OPT_IMAGEN@
+Environment=CVD_OPT_TRAS_PINTADO=@OPT_TRAS@
+Environment=CVD_OPT_PRERENDER=@OPT_PRERENDER@
+Environment=CVD_OPT_PROCESOS=@OPT_PROCESOS@
+ExecStart=@PYTHON@ -I @PROGRAMA@
+Restart=always
+RestartSec=1
+Nice=5
+MemoryMax=@OPT_MEMORIA@
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

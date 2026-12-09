@@ -1,0 +1,14 @@
+# Generado por optimizar.sh (pieza red). Para quitarlo: optimizar.sh quitar red
+[Unit]
+Description=optimizar: ventana TCP inicial de @VENTANA@ paquetes en las rutas por defecto
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/optimizar-ventana-inicial
+ExecStop=/usr/local/sbin/optimizar-ventana-inicial quitar
+
+[Install]
+WantedBy=multi-user.target

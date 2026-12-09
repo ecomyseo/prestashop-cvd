@@ -1,0 +1,11 @@
+[Unit]
+Description=Rehace cada noche la lista del catálogo para el calentador de la caché cvd, instancia @N@
+Documentation=file://@DOC@
+
+[Timer]
+OnCalendar=*-*-* 04:20:00
+RandomizedDelaySec=40m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

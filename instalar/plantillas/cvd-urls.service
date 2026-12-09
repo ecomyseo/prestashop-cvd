@@ -1,0 +1,27 @@
+[Unit]
+Description=Lista del catálogo para el calentador de la caché cvd, instancia @N@
+Documentation=file://@DOC@
+After=network.target mariadb.service mysql.service
+
+[Service]
+Type=oneshot
+User=@USUARIO@
+Group=@GRUPO@
+Environment=CVD_RAIZ=@RAIZ@
+Environment=CVD_HOST=@HOST@
+Environment=CVD_PROTO=@PROTO@
+Environment=CVD_SALIDA=/var/lib/cvd-urls-@N@/urls.txt
+ExecStart=@PHP@ -d opcache.enable_cli=0 @URLS_PHP@
+# La lista la lee el calentador, que corre con otro usuario.
+StateDirectory=cvd-urls-@N@
+StateDirectoryMode=0755
+UMask=0022
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=2h
+# Arrancar PrestaShop escribe en var/ (caché de Symfony, registros); el resto del disco, de lectura.
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@RAIZ@/var
+PrivateTmp=true
+NoNewPrivileges=true

@@ -1,0 +1,10 @@
+# Generado por optimizar.sh (pieza h3).
+[Unit]
+Description=Pone al día la Nginx de HTTP/3 si nginx.org publica una estable nueva (optimizar.sh, pieza h3)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@SBIN@ actualizar
+Nice=10

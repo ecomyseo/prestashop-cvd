@@ -1,0 +1,42 @@
+[Unit]
+Description=Calentador de la caché cvd, instancia @N@
+Documentation=file://@DOC@
+After=network.target nginx.service cvd-vigilante-@N@.service
+Wants=cvd-vigilante-@N@.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+# Grupo del registro de aprendizaje del borde (adm en Debian y Ubuntu): para seguir leyéndolo después de que logrotate
+# lo rehaga con permisos 0640.
+SupplementaryGroups=@GRUPO_LOG@
+EnvironmentFile=@CLAVE@
+Environment=CVD_BORDE=@BORDE@
+Environment=CVD_CONTROL=@CONTROL@
+Environment=CVD_HOST=@HOST@
+Environment=CVD_PROTO=@PROTO@
+Environment=CVD_LOG=@LOG@
+Environment=CVD_URLS=/var/lib/cvd-urls-@N@/urls.txt
+Environment=CVD_CUBOS=@CUBOS@
+Environment=CVD_COD=@COD@
+Environment=CVD_TOPE=@TOPE@
+Environment=CVD_CALIENTES=@CALIENTES@
+Environment=CVD_CONEXIONES=@CONEXIONES@
+Environment=CVD_MAXIMO=@MAXIMO@
+ExecStartPre=-+/usr/bin/setfacl -m g:@GRUPO_LOG@:x /var/log/nginx
+# Hay servidores Plesk sin setfacl (paquete acl) y con la carpeta en root:root 0750: sin esto no se aprende ninguna visita.
+ExecStartPre=-+/usr/bin/find /var/log/nginx -maxdepth 0 -group root ! -perm -o=x -exec chgrp @GRUPO_LOG@ {} +
+ExecStart=@PYTHON@ -I @CALENTADOR@
+StateDirectory=cvd-calentador-@N@
+Restart=always
+RestartSec=5
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=256M
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,22 @@
+[Unit]
+Description=PHP @V@ compilado a medida (optimizar.sh), en lugar de @SERVICIO@
+Documentation=file://@DOC@
+After=network.target
+Conflicts=@SERVICIO@.service
+
+# AVISO: este PHP no recibe las actualizaciones de seguridad de la distribución. Para volver al de la distribución:
+#   optimizar.sh quitar php-compilado
+[Service]
+Type=simple
+Environment=PHP_INI_SCAN_DIR=
+ExecStartPre=/bin/bash @GENERADOR@
+ExecStartPre=/bin/mkdir -p /run/php
+ExecStartPre=@FPM@ -t -c @INI@ -y @CONF@
+ExecStart=@FPM@ --nodaemonize -c @INI@ -y @CONF@
+@POST@
+ExecReload=/bin/kill -USR2 $MAINPID
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

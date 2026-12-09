@@ -1,0 +1,30 @@
+[Unit]
+Description=Vigilante de la caché versionada por datos (cvd), instancia @N@
+Documentation=file://@DOC@
+After=network.target mariadb.service mysql.service nginx.service
+Wants=nginx.service
+
+[Service]
+Type=simple
+User=@USUARIO@
+Group=@GRUPO@
+EnvironmentFile=@ENV@
+EnvironmentFile=@CLAVE@
+# allow_url_fopen=1: el vigilante habla con el control de Nginx por http con file_get_contents, y los php.ini de cPanel
+# (ea-php) lo traen apagado: sin él no llega ninguna versión a Nginx y la instalación se deshace.
+ExecStart=@PHP@ -d opcache.enable_cli=0 -d allow_url_fopen=1 @VIGILANTE@
+Restart=always
+RestartSec=1
+Nice=5
+# Solo puede escribir en la carpeta de caché de la tienda (el centinela de vaciado); el resto del disco, de lectura.
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@ESCRIBE@
+# Aquí deja el aviso para que root rehaga los disparadores (cvd-disparadores-@N@.path).
+RuntimeDirectory=cvd-vigilante-@N@
+RuntimeDirectoryMode=0700
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
