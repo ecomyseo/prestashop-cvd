@@ -1,10 +1,12 @@
 // Las reglas de precarga de cvd-especulacion.json, tal como cvd.sh las escribe en la configuración de nginx (con las
 // barras dobladas) y nginx las devuelve, siguen siendo el mismo JSON; y sus exclusiones apartan los enlaces que cambian
 // algo (añadir al carrito, borrar, salir, cambiar de moneda) sin apartar las páginas normales.
-// Uso: node pruebas-especulacion.mjs cvd-especulacion.json fichero-con-lo-que-va-en-nginx
+// Uso: node pruebas-especulacion.mjs reglas.json fichero-con-lo-que-va-en-nginx prerender|prefetch
 import fs from 'node:fs';
 
-const [plantilla, enNginx] = process.argv.slice(2);
+const [plantilla, enNginx, modo = 'prerender'] = process.argv.slice(2);
+// Con «prerender» van las dos reglas; con «prefetch», solo la de descargar. Y cada una con sus ganas.
+const pedidas = modo === 'prefetch' ? {prefetch: 'eager'} : {prefetch: 'eager', prerender: 'moderate'};
 const original = fs.readFileSync(plantilla, 'utf8').replace(/\n/g, '');
 const escrito = fs.readFileSync(enNginx, 'utf8');
 // Lo que hace nginx con una cadena entre comillas: «\\», «\'» y «\"» pierden la barra; «\t», «\r» y «\n» son control.
@@ -19,10 +21,18 @@ try {
 } catch (e) {
   fallo('lo que sirve nginx no es JSON y Chrome descartaría todas las reglas: ' + e.message);
 }
+if (reglas && Object.keys(reglas).sort().join() !== Object.keys(pedidas).sort().join()) {
+  fallo('con --precarga=' + modo + ' salen las reglas «' + Object.keys(reglas).join() + '»');
+}
+for (const [clase, ganas] of Object.entries(pedidas)) {
+  const sale = reglas && reglas[clase] && reglas[clase][0].eagerness;
+  if (reglas && sale !== ganas) fallo(clase + ' debe ir con eagerness ' + ganas + ' y lleva ' + sale);
+}
 let probadas = false;
-if (reglas && typeof URLPattern === 'function') {
+for (const clase of Object.keys(pedidas)) {
+  if (!reglas || !reglas[clase] || typeof URLPattern !== 'function') continue;
   probadas = true;
-  const y = (reglas.prefetch || reglas.prerender)[0].where.and;
+  const y = reglas[clase][0].where.and;
   const base = 'https://tienda.test/';
   const todas = new URLPattern(y[0].href_matches, base);
   const fuera = y.filter((c) => c.not && c.not.href_matches).map((c) => new URLPattern(c.not.href_matches, base));

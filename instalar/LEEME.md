@@ -242,8 +242,9 @@ Alrededor del borde, para que la página entera (no solo el HTML) llegue antes:
   (un solo sitio) y recargar Nginx; si no, se siguen sirviendo las páginas hechas con la versión anterior.
 - **Caché del navegador**: imágenes, CSS, JS y fuentes con `Cache-Control`: un año para lo que cambia de nombre cuando
   cambia (los ficheros combinados de PrestaShop, las fotos de producto, las fuentes) y una hora para el resto.
-- **Precarga**: una cabecera `Speculation-Rules` le dice al navegador que pida la página a la que va el visitante al
-  pasar por encima del enlace. Solo se precargan páginas que salen de la copia; el resto (cerrar sesión, carrito) se
+- **Precarga**: una cabecera `Speculation-Rules` le dice al navegador que **descargue** la página a la que va el
+  visitante en cuanto apunta al enlace (`prefetch` con `eagerness: eager`; en Chrome, nada más ponerse encima con el
+  ratón y, en el móvil, según lo que se ve en pantalla). Solo se precargan páginas que salen de la copia; el resto (cerrar sesión, carrito) se
   rechaza sin llegar a PrestaShop. Las reglas se sirven como `application/speculationrules+json`: con otro tipo, Chrome
   las descarta sin avisar (hasta esta versión se servían como `application/json` y la precarga no llegó a funcionar
   nunca); la instalación comprueba el tipo y para si no es ese.
@@ -253,8 +254,9 @@ Alrededor del borde, para que la página entera (no solo el HTML) llegue antes:
   en la configuración de Nginx el instalador duplica las barras invertidas (Nginx quita una al leerlas).
 - **Sin `unload`**: el borde manda `Permissions-Policy: unload=()`. Un módulo que escuche `unload` impide que Chrome
   guarde la página para volver atrás al instante; con la cabecera, ese aviso no se registra.
-- **Pintar por adelantado** (`--precarga=prerender`): además de pedirla, Chrome monta la página entera en segundo plano
-  y al hacer clic la enseña ya hecha. Medido en el banco de pruebas (Chrome 159, 41 ms de ida y vuelta,
+- **Pintar por adelantado** (`--precarga=prerender`, por defecto): además de descargarla, si el visitante se detiene
+  en el enlace o lo toca (`eagerness: moderate`), Chrome monta la página entera en segundo plano y al hacer clic la
+  enseña ya hecha. Medido en el banco de pruebas (Chrome 159, 41 ms de ida y vuelta,
   ficha de producto entrando desde la portada): **6 de 6 entradas ya pintadas, LCP mediana 134 ms (108-155)**, frente a
   los 220-270 ms de la misma ficha pedida al hacer clic. Mientras se pinta por adelantado:
   - Una **guardia** (el primer `<script>` de la página) no deja entrar ningún `<script>` de otro sitio (Analytics, Tag
@@ -482,7 +484,7 @@ bash instalar/optimizar.sh instalar cvd --plataforma=prestashop --raiz=/var/www/
 | `--optimizador-imagen=10240` | `10240` | Bytes como máximo de la foto principal que viaja dentro de la página; `0`, ninguna. |
 | `--optimizador-procesos=auto` | `auto` | Procesos que arreglan páginas a la vez. Un proceso de Python usa un solo núcleo, y una página de 700 KB cuesta unos 4 s de CPU. `auto` pone la mitad de los núcleos (hasta 8) y nunca más de los que caben en un cuarto de la memoria libre a 200 MB cada uno; en un servidor de 2 núcleos, uno. Un número fija la cantidad. Corren con prioridad baja (nice 10) para que la tienda gane siempre la CPU. |
 | `--optimizador-tras-pintado=si` o `no` | `si` | El JavaScript del pie, justo después del primer pintado, y lo de debajo de la primera pantalla sin maquetar hasta que se acerca; `no`, como antes. |
-| `--precarga=prerender\|prefetch\|no` | `prerender` | `prerender` pinta la página por adelantado al pasar el ratón o el dedo (gasta más en el navegador); `prefetch` solo la pide; `no` la quita. |
+| `--precarga=prerender\|prefetch\|no` | `prerender` | `prerender` descarga la página al apuntar al enlace y la pinta por adelantado si el visitante se detiene en él (gasta más en el navegador); `prefetch` solo la descarga; `no` quita las dos. |
 | `--calentador=5000` o `no` | `5000` | Páginas más pedidas que se mantienen guardadas. |
 | `--calentador-conexiones=2` | `2` | Peticiones a la vez del calentador al volver a pedir las más visitadas (de 1 a 8). |
 | `--calentador-maximo=auto` | `auto` | Peticiones a la vez mientras sobran procesador y memoria (de 1 a 32). `auto`: la mitad de los núcleos, 8 como mucho y nunca menos que las conexiones. |

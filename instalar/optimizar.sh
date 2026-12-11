@@ -142,8 +142,8 @@ cvd
                                cabe en la memoria libre; 1 = uno solo; corren con prioridad baja)
   --optimizador-tras-pintado=si|no   el JavaScript del pie, la hoja completa y lo que queda debajo de la
                                      primera pantalla, después del primer pintado
-  --precarga=prefetch|prerender|no   al pasar el ratón o el dedo, el navegador pide (prefetch) o pinta (prerender,
-                               por defecto) la página a la que va el visitante
+  --precarga=prerender|prefetch|no   al apuntar a un enlace el navegador descarga la página y, con prerender
+                               (por defecto), si se detiene en él la deja ya pintada
   --calentador=5000|no         páginas más pedidas que se mantienen guardadas (el resto del catálogo, con la máquina parada)
   --calentador-conexiones=2    peticiones a la vez del calentador (1-8)
   --calentador-maximo=auto     peticiones a la vez mientras sobran procesador y memoria (1-32; auto: la mitad de los

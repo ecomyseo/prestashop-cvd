@@ -2904,6 +2904,18 @@ cvd_mirar_robots() {
     fi
 }
 
+# Las reglas de precarga según --precarga ($1). La plantilla trae las dos: descargar la página en cuanto se apunta al
+# enlace («prefetch», eager) y dejarla pintada si el visitante se detiene en él («prerender», moderate). Con «prefetch»
+# se corta la segunda.
+cvd_reglas_precarga() {
+    local spec
+    spec=$(tr -d '\n' <"$PLANTILLAS/cvd-especulacion.json")
+    if [ "$1" = prefetch ]; then
+        spec="${spec%%, \"prerender\": *}}"
+    fi
+    printf '%s' "$spec"
+}
+
 cvd_pintar_borde() {
     local directas='(?!)'
     if [ "${#CVD_COOKIES[@]}" -gt 0 ]; then
@@ -3214,10 +3226,7 @@ cvd_instalar() {
     # (bfcache) y los está retirando de todos modos. Ninguna de las tiendas medidas los necesitaba (11/12/2026).
     cab="        add_header Permissions-Policy \"unload=()\" always;"
     if [ "$CVD_PRECARGA" != no ]; then
-        spec=$(tr -d '\n' <"$PLANTILLAS/cvd-especulacion.json")
-        if [ "$CVD_PRECARGA" = prerender ]; then
-            spec=${spec/\"prefetch\"/\"prerender\"}
-        fi
+        spec=$(cvd_reglas_precarga "$CVD_PRECARGA")
         # El JSON va entre comillas simples de nginx: una «'» lo cortaría y un «$» sería una variable. Y nginx quita una
         # barra de cada «\\», así que se doblan todas para que llegue tal cual («\\?» de las exclusiones).
         case $spec in *"'"* | *'$'*) fallo "cvd-especulacion.json no puede llevar comillas simples ni el signo del dólar" ;; esac

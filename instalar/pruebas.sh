@@ -535,15 +535,20 @@ if [ -n "$enchufes" ]; then no "optimizador: piezas sin enchufar:$enchufes"; els
 # Las reglas de precarga, escritas como las escribe cvd.sh y leídas como las lee nginx: el mismo JSON, y sus exclusiones.
 if command -v node >/dev/null 2>&1; then
     T_ESP=$(mktemp)
-    spec=$(tr -d '\n' <"$PLANTILLAS/cvd-especulacion.json")
-    printf '%s' "$spec" | sed 's/\\/\\\\/g' >"$T_ESP"
-    if r=$(node "$AQUI/pruebas-especulacion.mjs" "$PLANTILLAS/cvd-especulacion.json" "$T_ESP" 2>&1); then
-        si "precarga: ${r##*$'\n'}"
-    else
-        printf '%s\n' "$r" | tail -n 20
-        no "precarga: las reglas no salen enteras o no apartan lo que cambia algo"
-    fi
-    rm -f "$T_ESP"
+    T_REG=$(mktemp)
+    # La función de verdad, sacada de cvd.sh: lo que ella recorte es lo que se prueba.
+    eval "$(sed -n '/^cvd_reglas_precarga() {/,/^}/p' "$AQUI/piezas/cvd.sh")"
+    for modo in prerender prefetch; do
+        cvd_reglas_precarga "$modo" >"$T_REG"
+        sed 's/\\/\\\\/g' "$T_REG" >"$T_ESP"
+        if r=$(node "$AQUI/pruebas-especulacion.mjs" "$T_REG" "$T_ESP" "$modo" 2>&1); then
+            si "precarga ($modo): ${r##*$'\n'}"
+        else
+            printf '%s\n' "$r" | tail -n 20
+            no "precarga ($modo): las reglas no salen enteras o no apartan lo que cambia algo"
+        fi
+    done
+    rm -f "$T_ESP" "$T_REG"
 else
     echo "--     sin node: no se prueban las reglas de precarga"
 fi
