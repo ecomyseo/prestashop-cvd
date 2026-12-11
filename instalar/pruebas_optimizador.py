@@ -293,6 +293,97 @@ sin_prerender = tras(CON_FUERA)[0]
 if 'data-cvd-guardia' in sin_prerender or 'text/cvd-fuera' in sin_prerender:
     fallos.append('prerender: sin CVD_OPT_PRERENDER=1 pone la guardia o retiene guiones')
 
+# Prioridad de las imágenes. La portada de Panda (st_swiper) llega sin src y la carga su JavaScript al final: sale ya
+# cargada, como la dejaría él, y con fetchpriority="high"; sus <source> también, y fuera la rueda de espera. Nunca high
+# con lazy; "low" en las diapositivas de Bootstrap que no se ven; lazy en el pie. Lo que trae la tienda no se toca.
+FICHEROS['/css/panda.css'] = '.swiper-lazy-loaded{opacity:1}' + ''.join('.nada%d{color:red}' % n for n in range(300))
+PANDA = ('<html><head><link rel="stylesheet" href="/css/panda.css"></head><body>'
+         '<div class="swiper-container"><div class="swiper-wrapper">'
+         '<div class="swiper-slide"><a href="/x"><picture><!--[if IE 9]><video style="display: none;"><![endif]-->'
+         '<source data-srcset="/img/movil.jpg" media="(max-width: 480px)"><!--<source data-srcset="/img/no.jpg">-->'
+         '<img class="st_swiper_image swiper-lazy " data-src="/img/uno.jpg" alt="Uno" width="1905" height="780" />'
+         '</picture></a><div class="swiper-lazy-preloader swiper-lazy-preloader-white"></div></div>'
+         '<div class="swiper-slide"><img class="st_swiper_image swiper-lazy" data-src="/img/dos.jpg" alt="Dos"></div>'
+         '</div></div>%s'
+         '<ul class="carousel-inner"><li class="carousel-item active"><div><img src="/img/a.jpg" alt="A"></div>'
+         '<li class="carousel-item "><div><img src="/img/b.jpg" alt="B"></div>'
+         '<li class="carousel-item"><img src="/img/c.jpg" alt="C" fetchpriority="auto">'
+         '<li class="otro"><img src="/img/d.jpg" alt="D"></ul>'
+         '<noscript><img src="/img/n.png" alt="N" fetchpriority="high" loading="lazy"></noscript>'
+         '<footer id="footer"><div><img src="/img/f.png" alt="F"><img src="/img/g.png" alt="G" loading="eager">'
+         '<img src="data:image/gif;base64,R0" data-src="/img/h.png" alt="H">'
+         '<img src="/img/vacia.gif" data-src="/img/i.png" alt="I"></div></footer>'
+         '<img src="/img/despues.png" alt="Despues"></body></html>')
+
+
+def imagen_de(html, alt):
+    for m in re.finditer(r'<img\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>', html):
+        atr = o.atributos(m.group(0)[4:-1])
+        if atr.get('alt') == alt:
+            return atr
+    return None
+
+
+pedidas_img = []
+
+
+def traer_img(url, aceptar, borde=False):
+    if '/img/' in url:
+        pedidas_img.append(o.urlsplit(url).path)
+        return 200, 'image/jpeg', b'x' * 100
+    return traer(url, aceptar, borde)
+
+
+pagina = o.Pagina('tienda.test', traer_img, 10240)
+nuevo = pagina.arreglar(PANDA % '')
+uno, dos = imagen_de(nuevo, 'Uno'), imagen_de(nuevo, 'Dos')
+for falta, mal in (
+        ('portada con src', not uno or uno.get('src') != '/img/uno.jpg' or 'data-src' in uno),
+        ('portada con fetchpriority="high"', not uno or uno.get('fetchpriority') != 'high' or 'loading' in uno),
+        ('portada marcada como cargada para Swiper', not uno or 'swiper-lazy-loaded' not in uno.get('class', '').split()),
+        ('<source> con srcset', not re.search(r'<source\s+media="\(max-width: 480px\)" srcset="/img/movil\.jpg">', nuevo)),
+        ('<source> de un comentario intacta', '<!--<source data-srcset="/img/no.jpg">-->' not in nuevo),
+        ('sin la rueda de espera', 'swiper-lazy-preloader' in nuevo),
+        ('la segunda diapositiva sigue perezosa', not dos or 'src' in dos or dos.get('data-src') != '/img/dos.jpg'),
+        ('lo crítico ve la portada ya cargada', '.swiper-lazy-loaded{opacity:1}' not in nuevo),
+        ('activa intacta', imagen_de(nuevo, 'A') != {'src': '/img/a.jpg', 'alt': 'A'}),
+        ('baja la que no se ve', (imagen_de(nuevo, 'B') or {}).get('fetchpriority') != 'low'),
+        ('la que trae su prioridad intacta', (imagen_de(nuevo, 'C') or {}).get('fetchpriority') != 'auto'),
+        ('un <li> cierra el anterior', 'fetchpriority' in (imagen_de(nuevo, 'D') or {})),
+        ('<noscript> intacto', '<img src="/img/n.png" alt="N" fetchpriority="high" loading="lazy">' not in nuevo),
+        ('perezosa en el pie', (imagen_de(nuevo, 'F') or {}).get('loading') != 'lazy'),
+        ('la del pie con su carga intacta', (imagen_de(nuevo, 'G') or {}).get('loading') != 'eager'),
+        ('la del pie con carga propia intacta', 'loading' in (imagen_de(nuevo, 'H') or {})),
+        ('la del pie con su cargador perezoso intacta', 'loading' in (imagen_de(nuevo, 'I') or {})),
+        ('después del pie, intacta', 'loading' in (imagen_de(nuevo, 'Despues') or {})),
+        ('apuntado en hechos', not {'portada', 'baja 1', 'perezosa 1'} <= set(pagina.hechos))):
+    if mal:
+        fallos.append('prioridad: falla %s (%s)' % (falta, pagina.hechos))
+#  Sin <source>, la portada sería la imagen principal que se mete en la página: pesa demasiado para pedirla cada vez.
+o.Pagina('tienda.test', traer_img, 10240).arreglar((PANDA % '').replace(
+    '<source data-srcset="/img/movil.jpg" media="(max-width: 480px)">', '').replace(
+    '<!--<source data-srcset="/img/no.jpg">-->', ''))
+if '/img/uno.jpg' in pedidas_img:
+    fallos.append('prioridad: la portada de Panda se pide para meterla en la página')
+otra = o.Pagina('tienda.test', traer, 0)
+if otra.prioridad(nuevo) != nuevo or otra.hechos:
+    fallos.append('prioridad: no se aplica dos veces')
+# Si la página ya marca su imagen principal, la de Panda se queda como está; y la principal nunca con lazy.
+LOGO = '<img src="/img/logo.png" alt="Logo" fetchpriority="high" loading="lazy">'
+pagina = o.Pagina('tienda.test', traer, 0)
+nuevo = pagina.prioridad(PANDA % LOGO)
+if 'src' in (imagen_de(nuevo, 'Uno') or {'src': 1}) or 'swiper-lazy-preloader' not in nuevo:
+    fallos.append('prioridad: con otra imagen principal la portada de Panda no se toca')
+if (imagen_de(nuevo, 'Logo') or {}) != {'src': '/img/logo.png', 'alt': 'Logo', 'fetchpriority': 'high'} \
+        or 'alta 1' not in pagina.hechos or 'portada' in pagina.hechos:
+    fallos.append('prioridad: fetchpriority="high" con loading="lazy" pierde lo segundo (%s)' % pagina.hechos)
+# Una diapositiva sin cerrar o que no es la primera: no se sabe dónde acaba, no se toca.
+for motivo, html in (('sin cerrar', (PANDA % '').split('<ul class="carousel-inner">')[0].replace('</div></div>', '')),
+                     ('segunda', (PANDA % '').replace('<div class="swiper-slide"><a', '<div class="swiper-slide"></div>'
+                                                      '<div class="swiper-slide"><a', 1))):
+    if 'src' in (imagen_de(o.Pagina('tienda.test', traer, 0).prioridad(html), 'Uno') or {'src': 1}):
+        fallos.append('prioridad: portada de Panda %s, tocada' % motivo)
+
 nodo = shutil.which('node')
 if nodo:
     for nombre, guion in (('cola', o.COLA), ('cargador', o.CARGADOR), ('guardia', o.GUARDIA.replace('@F@', '0')),
@@ -366,6 +457,50 @@ if (MODO === 'imagen') {
     roto = o.CARGADOR.replace('if(d.prerendering)', 'if(0)')
     if roto == o.CARGADOR or not ejecuta(ENTORNO + cuerpo_de(roto) + COMPROBAR, 'prerender'):
         fallos.append('prerender: la prueba del cargador no caza un cargador que no espera a que el visitante entre')
+
+    # Entre un guion en línea y el siguiente, el cargador cede el turno con scheduler.yield() para que un toque del
+    # visitante no espere a que acaben todos (INP). Sin scheduler.yield, seguidos como siempre. Y siempre en orden.
+    CEDER = r'''var MODO = process.argv[2], timers = [], now = 0, tarea = 0, hechos = [];
+global.requestAnimationFrame = function (f) { timers.push({f: f, at: now + 16}); };
+global.setTimeout = function (f, ms) { timers.push({f: f, at: now + (ms || 0)}); };
+function step(ms) {
+  var fin = now + ms;
+  while (now < fin) {
+    now += 1;
+    var ya = timers.filter(function (x) { return x.at <= now; });
+    timers = timers.filter(function (x) { return x.at > now; });
+    ya.forEach(function (x) { tarea++; x.f(); });
+  }
+}
+function guion(nombre) {
+  return {text: nombre, attributes: [{name: 'type', value: 'text/cvd-tras-pintado'}],
+    hasAttribute: function () { return false; },
+    parentNode: {replaceChild: function (n) { if (n.text) hechos.push([n.text, tarea]); }}};
+}
+var lista = [guion('a'), guion('b'), guion('c')], EventTarget = {prototype: {addEventListener: function () {}}};
+var document = {readyState: 'complete', body: {style: {}}, prerendering: false,
+  querySelector: function () { return null; },
+  querySelectorAll: function (s) { return s.indexOf('cvd-tras-pintado') >= 0 ? lista.splice(0) : []; },
+  createElement: function () { return {setAttribute: function () {}, addEventListener: function () {}}; }};
+var window = MODO === 'ceder' ? {scheduler: {yield: function () {
+  return {then: function (ok) { timers.push({f: ok, at: now}); }}; }}} : {};
+'''
+    CEDER_COMPROBAR = r'''
+function mal(m) { console.log(m); process.exit(1); }
+step(400);
+var orden = hechos.map(function (h) { return h[0]; }).join(''), t = hechos.map(function (h) { return h[1]; });
+if (orden !== 'abc') mal('los guiones no salen en orden: ' + orden);
+var cede = t[1] > t[0] && t[2] > t[1];
+if (MODO === 'ceder' && !cede) mal('no cede el turno entre un guion y el siguiente: ' + t);
+if (MODO === 'sin' && t[2] !== t[0]) mal('sin scheduler.yield los guiones no van seguidos: ' + t);
+'''
+    for modo in ('ceder', 'sin'):
+        error = ejecuta(CEDER + cuerpo_de(o.CARGADOR) + CEDER_COMPROBAR, modo)
+        if error:
+            fallos.append('ceder el turno (%s): %s' % (modo, error))
+    roto = o.CARGADOR.replace('cede(f)', 'f()')
+    if roto == o.CARGADOR or not ejecuta(CEDER + cuerpo_de(roto) + CEDER_COMPROBAR, 'ceder'):
+        fallos.append('ceder el turno: la prueba no caza un cargador que no cede el turno')
 
     # GUARDIA con una ventana de mentira: mientras se pinta por adelantado retiene los <script> de otro sitio (por
     # appendChild, insertBefore, append e insertAdjacentElement) y las balizas; al entrar los suelta en orden, una vez,

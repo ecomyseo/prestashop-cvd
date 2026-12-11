@@ -849,6 +849,8 @@ ABAJO = (('.product__bottom', _CLASE % 'product__bottom'), ('.ps-categoryproduct
 REGLA_ABAJO = '{content-visibility:auto;contain-intrinsic-size:auto 600px}'
 PRECARGAR = ('<script data-cvd-precargar>(function(d){var p=d.querySelector("template[data-cvd-precargas]");'
              'if(p)d.head.appendChild(d.importNode(p.content,true))})(document);</script>')
+# Entre un guion en línea y el siguiente, cede el turno con scheduler.yield() (donde existe) para que un toque del
+# visitante no espere a que acaben todos; sin él, sigue de seguido como siempre. El orden no cambia.
 CARGADOR = ('<script data-cvd-cargador>(function(d,w){var hecho=0,ya2=0;'
             'function suelta(){var s=d.querySelector("style[data-cvd-abajo]"),r=s&&s.sheet&&s.sheet.cssRules[0];'
             'if(!r||!("contentVisibility" in d.body.style))return;'
@@ -860,6 +862,7 @@ CARGADOR = ('<script data-cvd-cargador>(function(d,w){var hecho=0,ya2=0;'
             'requestAnimationFrame(function(){setTimeout(g,0)});setTimeout(g,200)}'
             'function corre(){if(hecho)return;hecho=1;suelta();if(d.prerendering)'
             'EventTarget.prototype.addEventListener.call(d,"prerenderingchange",entra,{once:true});else guiones()}'
+            'function cede(g){var y=w.scheduler;if(y&&y.yield)y.yield().then(g,g);else g()}'
             'function guiones(){var l=[].slice.call(d.querySelectorAll(\'script[type="text/cvd-tras-pintado"]\'));'
             'l=l.filter(function(s){return!s.hasAttribute("data-cvd-defer")})'
             '.concat(l.filter(function(s){return s.hasAttribute("data-cvd-defer")}));'
@@ -870,7 +873,7 @@ CARGADOR = ('<script data-cvd-cargador>(function(d,w){var hecho=0,ya2=0;'
             'n.setAttribute(a.name==="data-cvd-diferido"?"src":a.name,a.value)}'
             'if(v.hasAttribute("data-cvd-diferido")){n.async=false;n.addEventListener("load",f);'
             'n.addEventListener("error",f);v.parentNode.replaceChild(n,v)}'
-            'else{n.text=v.text;v.parentNode.replaceChild(n,v);f()}})(0)}'
+            'else{n.text=v.text;v.parentNode.replaceChild(n,v);cede(f)}})(0)}'
             'function va(){if(ya2)return;ya2=1;requestAnimationFrame(function(){setTimeout(corre,0)});'
             'setTimeout(corre,200)}'
             'function arranca(){var i=d.querySelector(\'img[fetchpriority="high"]\');if(!i||i.complete)return va();'
@@ -922,6 +925,20 @@ def _con_atributos(etiqueta, texto):
     return etiqueta[:fin].rstrip() + ' ' + texto + etiqueta[fin:]
 
 
+def _comillas(valor):
+    return valor.replace('"', '&quot;')
+
+
+# Prioridad de las imágenes: fetchpriority="high" solo en la principal y nunca junto a loading="lazy" (el navegador la
+# pediría tarde igual), "low" en las diapositivas de un carrusel que no se ven y loading="lazy" en el pie y los bloques de
+# abajo. Para saber dónde está cada <img> se recorren los bloques que la contienen.
+BLOQUES = ('div', 'li', 'ul', 'ol', 'section', 'footer', 'article', 'aside', 'nav', 'main', 'header')
+MARCA_BLOQUE = r'</?(?:%s|img)(?![\w-])' % '|'.join(BLOQUES)
+PEREZOSAS = {'data-src', 'data-lazy', 'data-lazy-src', 'data-original', 'data-srcset'}
+RUEDA_SWIPER = re.compile(r'''<(div|span)\b(?:[^>"']|"[^"]*"|'[^']*')*?\bclass\s*=\s*["'][^"'>]*(?<![\w-])'''
+                          r'''swiper-lazy-preloader(?![\w-])[^"'>]*["'](?:[^>"']|"[^"]*"|'[^']*')*>\s*</\1\s*>''', re.I)
+
+
 # Con --precarga=prerender, antes de todo (y de la COLA): mientras la página se pinta por adelantado (document.prerendering)
 # no deja entrar en ella ningún <script> de otro sitio (Google Analytics, Tag Manager, píxeles) ni salir balizas
 # (navigator.sendBeacon) ni peticiones de la página (XMLHttpRequest, fetch). Los guarda en orden y, cuando el visitante entra en la página (prerenderingchange) y ya se ha
@@ -967,7 +984,7 @@ class Pagina:
         self.maquina, self.traer, self.imagen_max, self.tras_pintado = maquina, traer, imagen_max, tras_pintado
         self.hechos, self.aplazados, self.diferir, self.precargas = [], 0, False, []
         self.prerender, self.fueras = prerender, 0
-        self.barreras = []
+        self.barreras, self.heroe = [], None
 
     def hojas(self, html):
         """Las hojas que paran el pintado: (posición, etiqueta, dirección)."""
@@ -1125,13 +1142,128 @@ class Pagina:
         MEDIDAS[url] = (time.monotonic() + MEDIDA_VALE, wh)
         return wh
 
+    def prioridad(self, html):
+        """Con qué prioridad pide el navegador cada <img>.
+
+        - La primera diapositiva del carrusel de Panda (st_swiper) llega sin src: su JavaScript la carga al final y es lo
+          más grande de la portada. Se le pone ya como la dejaría él (src, swiper-lazy-loaded) y con fetchpriority="high",
+          salvo que la página ya marque otra imagen como principal.
+        - fetchpriority="high" con loading="lazy": se quita lo segundo, que la retrasa hasta saber si se ve.
+        - Las de una diapositiva de Bootstrap que no es la activa (no se ven): fetchpriority="low".
+        - Las del pie y de los bloques de abajo (los de ABAJO): loading="lazy".
+        Solo cambia las que no traen ya su prioridad o su carga: lo que decidió la tienda manda."""
+        bajo, pila, imagenes = _minusculas(html), [], []
+
+        def cierra(k, donde):
+            for e in pila[k:]:
+                e['fin'] = donde
+            del pila[k:]
+
+        for i in _reales(html, MARCA_BLOQUE):
+            if bajo.startswith('</', i):
+                nombre = re.match(r'</([a-z]+)', bajo[i:i + 12]).group(1)
+                k = next((k for k in range(len(pila) - 1, -1, -1) if pila[k]['nombre'] == nombre), -1)
+                if k >= 0:
+                    cierra(k, i)
+                continue
+            m = ETIQUETA.match(html, i)
+            if not m:
+                continue
+            nombre, atr = m.group(1).lower(), atributos(m.group(2))
+            if nombre == 'img':
+                caja = next((e for e in reversed(pila) if e['tipo']), None)
+                imagenes.append((m, atr, caja, any(e['abajo'] for e in pila)))
+                continue
+            if nombre == 'li':  # Un <li> cierra el anterior de la misma lista, aunque quede un <div> abierto dentro.
+                for k in range(len(pila) - 1, -1, -1):
+                    if pila[k]['nombre'] == 'li':
+                        cierra(k, i)
+                        break
+                    if pila[k]['nombre'] != 'div':
+                        break
+            clases = set(atr.get('class', '').lower().split())
+            e = {'nombre': nombre, 'fin': -1, 'tipo': '', 'indice': 0, 'cuenta': 0, 'activo': 'active' in clases,
+                 'envoltorio': 'swiper-wrapper' in clases,
+                 'abajo': atr.get('id', '').strip().lower() == 'footer' or bool(clases & {'product__bottom',
+                                                                                         'ps-categoryproducts'})}
+            if 'swiper-slide' in clases:
+                padre = next((x for x in reversed(pila) if x['envoltorio']), None)
+                e['tipo'] = 'swiper'
+                if padre:
+                    padre['cuenta'] += 1
+                    e['indice'] = padre['cuenta']
+            elif 'carousel-item' in clases:
+                e['tipo'] = 'carrusel'
+            pila.append(e)
+
+        heroe = None
+        if not any(a.get('fetchpriority', '').strip().lower() == 'high' for _, a, _, _ in imagenes):
+            primera = next((x for x in imagenes if 'st_swiper_image' in x[1].get('class', '').lower().split()), None)
+            if primera:
+                m, atr, caja, _ = primera
+                clases = set(atr.get('class', '').lower().split())
+                src = atr.get('src', '').strip().lower()
+                if ('swiper-lazy' in clases and not clases & {'swiper-lazy-loaded', 'swiper-lazy-loading'}
+                        and atr.get('data-src', '').strip() and (not src or src.startswith('data:'))
+                        and caja and caja['tipo'] == 'swiper' and caja['indice'] == 1 and caja['fin'] > m.end()):
+                    heroe = primera
+        cambios, altas, bajas, perezosas = [], 0, 0, 0
+        for x in imagenes:
+            m, atr, caja, abajo = x
+            prio = atr.get('fetchpriority', '').strip().lower()
+            src = atr.get('src', '').strip()
+            real = bool(src) and not src.lower().startswith('data:')
+            if x is heroe:
+                texto = 'class="%s" src="%s"' % (_comillas((atr.get('class', '').strip() + ' swiper-lazy-loaded').strip()),
+                                                 _comillas(atr['data-src'].strip()))
+                if atr.get('data-srcset', '').strip():
+                    texto += ' srcset="%s"' % _comillas(atr['data-srcset'].strip())
+                nueva = _con_atributos(_sin_atributos(m.group(0), {'class', 'src', 'srcset', 'data-src', 'data-srcset',
+                                                                   'loading', 'fetchpriority'}),
+                                       texto + ' fetchpriority="high"')
+                cambios.append((m.start(), m.end(), nueva))
+                self.heroe = nueva
+                abre = bajo.rfind('<picture', 0, m.start())
+                if abre >= 0 and bajo.find('</picture', abre, m.start()) < 0:
+                    for s in re.finditer(r'<source(?![\w-])', bajo[abre:m.start()]):
+                        f = ETIQUETA.match(html, abre + s.start())
+                        if not f or _inerte(html, f.start()):
+                            continue
+                        fuente = atributos(f.group(2))
+                        if fuente.get('data-srcset', '').strip() and 'srcset' not in fuente:
+                            cambios.append((f.start(), f.end(), _con_atributos(
+                                _sin_atributos(f.group(0), {'data-srcset'}),
+                                'srcset="%s"' % _comillas(fuente['data-srcset'].strip()))))
+                for r in RUEDA_SWIPER.finditer(html, m.end(), caja['fin']):
+                    if not _inerte(html, r.start()):
+                        cambios.append((r.start(), r.end(), ''))
+            elif prio == 'high' and atr.get('loading', '').strip().lower() == 'lazy':
+                cambios.append((m.start(), m.end(), _sin_atributos(m.group(0), {'loading'})))
+                altas += 1
+            elif not prio and real and caja and caja['tipo'] == 'carrusel' and not caja['activo']:
+                cambios.append((m.start(), m.end(), _con_atributos(m.group(0), 'fetchpriority="low"')))
+                bajas += 1
+            elif abajo and real and not prio and 'loading' not in atr and not set(atr) & PEREZOSAS:
+                cambios.append((m.start(), m.end(), _con_atributos(m.group(0), 'loading="lazy"')))
+                perezosas += 1
+        if not cambios:
+            return html
+        partes, pos = [], len(html)
+        for inicio, fin, texto in sorted(cambios, reverse=True):
+            partes += [html[fin:pos], texto]
+            pos = inicio
+        html = html[:pos] + ''.join(reversed(partes))
+        self.hechos += (['portada'] if heroe else []) + ['%s %d' % (n, v) for n, v in
+                                                         (('alta', altas), ('baja', bajas), ('perezosa', perezosas)) if v]
+        return html
+
     def imagen(self, html):
         if self.imagen_max <= 0:
             return html
         m = re.search(r'<img\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>', html, re.I)
         while m and (atributos(m.group(0)[4:-1]).get('fetchpriority', '').lower() != 'high' or _inerte(html, m.start())):
             m = re.compile(r'<img\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>', re.I).search(html, m.end())
-        if not m:
+        if not m or m.group(0) == self.heroe:  # La de la portada pesa demasiado: pedirla en cada página sería en balde.
             return html
         etiqueta, atr = m.group(0), atributos(m.group(0)[4:-1])
         abre = _minusculas(html).rfind('<picture', 0, m.start())
@@ -1338,7 +1470,7 @@ class Pagina:
                 or CSP_EN_PAGINA.search(html)):
             return html
         self.diferir = self.tras_pintado and _fin_cuerpo(html) >= 0
-        html = self.imagen(self.fuentes(self.abajo(self.estilos(self.en_linea(html)))))
+        html = self.imagen(self.fuentes(self.abajo(self.estilos(self.en_linea(self.prioridad(html))))))
         html = self.cargador(self.barrera(self.aplazar(self.fuera(html))))
         return self.guardia(self.reservar(html))
 

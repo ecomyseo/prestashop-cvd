@@ -505,6 +505,15 @@ grep -F 'location = /cvd-especulacion-$n.json { types { } default_type applicati
     "$AQUI/piezas/cvd.sh" >/dev/null || enchufes+=' las reglas de precarga no salen como application/speculationrules+json;'
 grep -F '"http://$CVD_BORDE/cvd-especulacion-$n.json"' "$AQUI/piezas/cvd.sh" >/dev/null ||
     enchufes+=' la instalación no comprueba el tipo de las reglas de precarga;'
+# Y enteras (11/12/2026): nginx quita una barra de cada «\\» de una cadena entre comillas; sin doblarlas, el «\\?» de las
+# exclusiones llegaba como «\?», que no es JSON, y Chrome habría descartado todas las reglas.
+grep -F "return 200 '\$(printf '%s' \"\$spec\" | sed 's/\\\\/\\\\\\\\/g')'; }" "$AQUI/piezas/cvd.sh" >/dev/null ||
+    enchufes+=' cvd.sh no dobla las barras de las reglas de precarga;'
+grep -F '[ "$cuerpo" != "$spec" ]' "$AQUI/piezas/cvd.sh" >/dev/null ||
+    enchufes+=' la instalación no comprueba que las reglas de precarga salgan enteras;'
+# Sin manejadores de «unload» en lo que sirve el borde, para que el botón de volver use la copia en memoria (bfcache).
+grep -F 'cab="        add_header Permissions-Policy \"unload=()\" always;"' "$AQUI/piezas/cvd.sh" >/dev/null ||
+    enchufes+=' el borde no pone Permissions-Policy unload=();'
 grep -F '"$PLANTILLAS/optimizador.py"' "$AQUI/piezas/cvd.sh" >/dev/null || enchufes+=' cvd.sh no instala optimizador.py;'
 awk '/^cvd_quitar_instancia\(\)/ { d = 1 } d && /local -a unidades=/ { u = 1 } u { s = s $0 } u && /\)$/ { exit }
     END { exit (s ~ /"cvd-optimizador-\$n\.service"/) ? 0 : 1 }' "$AQUI/piezas/cvd.sh" ||
@@ -522,6 +531,22 @@ grep -F 'reponer "$CVD_OPT/optimizador.py"' "$AQUI/piezas/cvd.sh" >/dev/null || 
 grep -E '^ +compresor compresor-html origen-marca webp webp-calidad optimizador optimizador-imagen optimizador-procesos optimizador-tras-pintado ' "$AQUI/optimizar.sh" \
     >/dev/null || enchufes+=' optimizar.sh no conoce --optimizador;'
 if [ -n "$enchufes" ]; then no "optimizador: piezas sin enchufar:$enchufes"; else si "optimizador: enchufado al compresor de páginas, a la clave y a quitar"; fi
+
+# Las reglas de precarga, escritas como las escribe cvd.sh y leídas como las lee nginx: el mismo JSON, y sus exclusiones.
+if command -v node >/dev/null 2>&1; then
+    T_ESP=$(mktemp)
+    spec=$(tr -d '\n' <"$PLANTILLAS/cvd-especulacion.json")
+    printf '%s' "$spec" | sed 's/\\/\\\\/g' >"$T_ESP"
+    if r=$(node "$AQUI/pruebas-especulacion.mjs" "$PLANTILLAS/cvd-especulacion.json" "$T_ESP" 2>&1); then
+        si "precarga: ${r##*$'\n'}"
+    else
+        printf '%s\n' "$r" | tail -n 20
+        no "precarga: las reglas no salen enteras o no apartan lo que cambia algo"
+    fi
+    rm -f "$T_ESP"
+else
+    echo "--     sin node: no se prueban las reglas de precarga"
+fi
 
 prueba_optimizador() (
     T=$(mktemp -d)

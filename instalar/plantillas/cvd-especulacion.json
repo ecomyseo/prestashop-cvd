@@ -1,1 +1,1 @@
-{"prefetch": [{"source": "document", "where": {"href_matches": "/*"}, "eagerness": "moderate"}]}
+{"prefetch": [{"source": "document", "where": {"and": [{"href_matches": "/*"}, {"not": {"href_matches": "/*\\?*(^|&)(add|delete|update|op|token|mylogout|logout|SubmitCurrency|action|ajax|id_currency)=*"}}, {"not": {"selector_matches": "[rel~=nofollow]"}}, {"not": {"selector_matches": ".no-prerender"}}]}, "eagerness": "moderate"}]}

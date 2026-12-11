@@ -3031,7 +3031,7 @@ cvd_pintar_borde() {
 cvd_instalar() {
     local n=$CVD_N pieza env unidad conf conf_o conf_m marca js u_webp u_opt u_cal u_urls t_urls log grupo_log cache_creada r
     local rutas='' privadas='' derivadas=''
-    local estado hit tipos spec cod_br='' br_f='' br_p='' webp_up='' webp_mapa='' regla='' cab='' limpia='' marca_linea=''
+    local estado hit tipos spec cuerpo cod_br='' br_f='' br_p='' webp_up='' webp_mapa='' regla='' cab='' limpia='' marca_linea=''
     local optimizada modo_marca antes geo_conf geo_huella geo_path='' pais_conf idioma_conf paises idiomas
     local origen_marca='' python3='' cabeceras cod_http cookies lineas u_rep p_rep def='' raros='[%$"\\]'
     cvd_cerrojo "$n"
@@ -3210,16 +3210,22 @@ cvd_instalar() {
         webp_up=$(printf 'upstream cvd_%s_webp {\n    server %s;\n    keepalive 16;\n}' "$n" "$CVD_WEBP")
         webp_mapa='    "~*image/webp.*:/.*\.(jpe?g|png)$" cvd_'"$n"'_webp;'
     fi
+    # Sin manejadores de «unload» en las páginas que sirve el borde: Chrome puede guardarlas para el botón de volver
+    # (bfcache) y los está retirando de todos modos. Ninguna de las tiendas medidas los necesitaba (11/12/2026).
+    cab="        add_header Permissions-Policy \"unload=()\" always;"
     if [ "$CVD_PRECARGA" != no ]; then
         spec=$(tr -d '\n' <"$PLANTILLAS/cvd-especulacion.json")
         if [ "$CVD_PRECARGA" = prerender ]; then
             spec=${spec/\"prefetch\"/\"prerender\"}
         fi
+        # El JSON va entre comillas simples de nginx: una «'» lo cortaría y un «$» sería una variable. Y nginx quita una
+        # barra de cada «\\», así que se doblan todas para que llegue tal cual («\\?» de las exclusiones).
+        case $spec in *"'"* | *'$'*) fallo "cvd-especulacion.json no puede llevar comillas simples ni el signo del dólar" ;; esac
         # «types { }» vacía la tabla de extensiones: con ella el .json salía como application/json, Chrome descarta las
         # reglas que no llegan como application/speculationrules+json y no precargaba nada (medido el 05/12/2026).
         regla="    location = /cvd-especulacion-$n.json { types { } default_type application/speculationrules+json;"
-        regla+=" add_header Cache-Control \"public, max-age=3600\"; return 200 '$spec'; }"
-        cab="        add_header Speculation-Rules '\"/cvd-especulacion-$n.json\"' always;"
+        regla+=" add_header Cache-Control \"public, max-age=3600\"; return 200 '$(printf '%s' "$spec" | sed 's/\\/\\\\/g')'; }"
+        cab+=$'\n'"        add_header Speculation-Rules '\"/cvd-especulacion-$n.json\"' always;"
         limpia="        add_header Clear-Site-Data \$cvd_${n}_limpia always;"
     fi
     cvd_paginas "$CVD_OPT/optimizador.py"
@@ -3467,10 +3473,15 @@ cvd_instalar() {
     if [ "$CVD_PRECARGA" != no ]; then
         tipo=$(curl -s -o /dev/null -w '%{content_type}' --max-time 30 -H "Host: $CVD_HOST" -H "X-Forwarded-Proto: $CVD_PROTO" \
             "http://$CVD_BORDE/cvd-especulacion-$n.json" 2>/dev/null || true)
-        if [ "${tipo%%;*}" = application/speculationrules+json ]; then
-            bien "las reglas de precarga ($CVD_PRECARGA) salen con su tipo ($tipo)"
-        else
+        # Y tal cual están en cvd-especulacion.json: una barra de menos en las exclusiones y Chrome descarta el JSON entero.
+        cuerpo=$(curl -s --max-time 30 -H "Host: $CVD_HOST" -H "X-Forwarded-Proto: $CVD_PROTO" \
+            "http://$CVD_BORDE/cvd-especulacion-$n.json" 2>/dev/null || true)
+        if [ "${tipo%%;*}" != application/speculationrules+json ]; then
             aviso "las reglas de precarga salen como «${tipo:-nada}» y Chrome las descarta: la tienda funciona igual, sin precarga"
+        elif [ "$cuerpo" != "$spec" ]; then
+            aviso "las reglas de precarga no salen como en cvd-especulacion.json y Chrome las descarta: la tienda funciona igual, sin precarga"
+        else
+            bien "las reglas de precarga ($CVD_PRECARGA) salen con su tipo ($tipo) y enteras"
         fi
     fi
 

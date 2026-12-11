@@ -228,6 +228,13 @@ Alrededor del borde, para que la página entera (no solo el HTML) llegue antes:
   ser otro recorte. Como la página se pinta antes, a las `<img>` de la tienda se les guarda el hueco
   con las medidas del fichero hasta que llegan (al cargar se quita y quedan como antes); sin esto, lo de debajo
   saltaba. Las de `srcset`, `<picture>` o carga perezosa por JavaScript se quedan como están.
+  **Prioridad de las fotos**: la primera diapositiva del carrusel de portada de Panda (`st_swiper`), que su JavaScript
+  carga al final y suele ser lo más grande de la página, sale ya con su `src` y `fetchpriority="high"`. A una foto con
+  `fetchpriority="high"` se le quita `loading="lazy"` (juntas, el navegador la pide tarde igual). Las diapositivas de un
+  carrusel de Bootstrap que no se ven llevan `fetchpriority="low"`, y las del pie y de los bloques de abajo,
+  `loading="lazy"`; las de en medio de la página no se tocan. `X-Cvd-Optimizada` lo cuenta como `portada`,
+  `alta N`, `baja N` y `perezosa N`. El cargador cede el turno con `scheduler.yield()` entre un guion y el siguiente
+  (donde el navegador lo tiene), para que un toque del visitante no espere a que acaben todos.
   Una página con CSP sale tal cual. Solo trabaja cuando la página no está guardada; si se cae, las páginas salen del origen como antes. Cada página
   arreglada lleva la cabecera `X-Cvd-Optimizada`. Las páginas ya guardadas no se rehacen al cambiar el optimizador
   (hasta que caducan, según `--tope`): `optimizar.sh instalar cvd` cambia la marca `|o…` del final de la clave de la caché del borde, y si se
@@ -240,6 +247,12 @@ Alrededor del borde, para que la página entera (no solo el HTML) llegue antes:
   rechaza sin llegar a PrestaShop. Las reglas se sirven como `application/speculationrules+json`: con otro tipo, Chrome
   las descarta sin avisar (hasta esta versión se servían como `application/json` y la precarga no llegó a funcionar
   nunca); la instalación comprueba el tipo y para si no es ese.
+  Las reglas no precargan enlaces con `add`, `delete`, `update`, `op`, `token`, `mylogout`, `logout`,
+  `SubmitCurrency`, `action`, `ajax` o `id_currency` en la dirección, ni los `rel="nofollow"` ni los que estén
+  dentro de un `.no-prerender`: el borde ya rechazaba esas peticiones, y así el navegador ni las intenta. Al ponerlas
+  en la configuración de Nginx el instalador duplica las barras invertidas (Nginx quita una al leerlas).
+- **Sin `unload`**: el borde manda `Permissions-Policy: unload=()`. Un módulo que escuche `unload` impide que Chrome
+  guarde la página para volver atrás al instante; con la cabecera, ese aviso no se registra.
 - **Pintar por adelantado** (`--precarga=prerender`): además de pedirla, Chrome monta la página entera en segundo plano
   y al hacer clic la enseña ya hecha. Medido en el banco de pruebas (Chrome 159, 41 ms de ida y vuelta,
   ficha de producto entrando desde la portada): **6 de 6 entradas ya pintadas, LCP mediana 134 ms (108-155)**, frente a
