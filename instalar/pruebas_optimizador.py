@@ -903,5 +903,36 @@ if pedidas != ['/img/ib%C3%A9rico%20x.png?v=1&b=a%20b']:
     fallos.append('tildes: dirección mal pedida %r' % pedidas)
 servidor.shutdown()
 
+# 18/12/2026: la versión en las direcciones de los guiones y hojas propios de módulos y tema.
+SELLADA = ('<html><head><link rel="stylesheet" href="/themes/t/a.css">'
+           '<link rel="stylesheet" href="/themes/t/assets/cache/c.css">'
+           '<script src="/modules/m/a.js"></script><script src="/modules/m/b.js?v=2"></script>'
+           '<script type="module" src="/modules/m/e.js"></script>'
+           '<script src="https://otra.test/modules/m/o.js"></script><script src="/js/i.js" integrity="sha256-x"></script>'
+           '<script>var u = "<link href=\'/modules/m/c.css\'>";</script></head>'
+           '<body><script data-cvd-diferido="/js/d.js" defer></script></body></html>')
+pagina = o.Pagina('tienda.test', None, 0)
+if pagina.sellar(SELLADA) != SELLADA:
+    fallos.append('sello: sin huella la página no se toca')
+pagina.sello = 'abc12345'
+sellada = pagina.sellar(SELLADA)
+if sellada.count('?v=fabc12345') != 3 or any(x not in sellada for x in (
+        'href="/themes/t/a.css?v=fabc12345"', 'src="/modules/m/a.js?v=fabc12345"',
+        'data-cvd-diferido="/js/d.js?v=fabc12345"')):
+    fallos.append('sello: direcciones mal selladas: ' + sellada)
+pagina = o.Pagina('tienda.test', None, 0)
+pagina.sello = 'abc12345'
+if pagina.arreglar(SELLADA, "script-src 'self'") != sellada:
+    fallos.append('sello: con CSP solo se sellan las direcciones')
+pagina = o.Pagina('tienda.test', traer, 0)
+pagina.sello = 'abc12345'
+if '<script src="/js/diferido.js?v=fabc12345" defer>' not in pagina.arreglar(PAGINA):
+    fallos.append('sello: no sale tras los demás arreglos')
+recuerdo = o.Traer(('127.0.0.1', 9), None, 'tienda.test')
+recuerdo.guardado['x'], recuerdo.peso = 1, 3
+recuerdo.olvidar()
+if recuerdo.guardado or recuerdo.peso:
+    fallos.append('sello: lo recordado de los ficheros no se olvida')
+
 print('\n'.join(fallos) or 'optimizador: todas las pruebas bien')
 sys.exit(1 if fallos else 0)

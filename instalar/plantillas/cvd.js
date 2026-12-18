@@ -86,6 +86,22 @@ function fichero(r) {
     return version ? ruta + '?' + version : ruta;
 }
 
+// 18/12/2026: la huella que dio el vigilante a los ficheros de módulos y temas. Va en la clave de lo que se guarda de
+// esas carpetas: al actualizar un módulo o el tema, las copias (br, gzip o sin comprimir) dejan de valer al momento. Lo
+// de assets/cache lleva su huella en el nombre, y el resto (fotos, /img) no depende de ella.
+function huella(r) {
+    if (!/^\/(themes|modules|js)\//.test(r.uri) || r.uri.indexOf('/assets/cache/') >= 0) {
+        return '';
+    }
+    const f = zona().get('f');
+    return f ? '|' + f : '';
+}
+
+// La misma huella a secas, para que el optimizador la ponga en las direcciones que van dentro de la página.
+function sello() {
+    return zona().get('f') || '';
+}
+
 // La cadena de parámetros de «uri», para decidir si la página se puede guardar.
 function parametros(r) {
     const u = uri(r);
@@ -197,6 +213,11 @@ function poner(r) {
     }
     d.set('v', v);
     d.set('t', String(Date.now()));
+    // La huella de los ficheros de módulos y temas; sin ella (el vigilante aún los recorre) se queda la anterior.
+    const f = r.args.f || '';
+    if (/^[0-9a-f]{8,32}$/.test(f)) {
+        d.set('f', f);
+    }
     d.delete('p');
     r.return(204);
 }
@@ -348,4 +369,4 @@ function guion(r) {
     }
 }
 
-export default {uri, parametros, fichero, version, respaldo, cubo, personal, poner, grupos, apagar, aviso, estado, resumen, cubos, guion};
+export default {huella, sello, uri, parametros, fichero, version, respaldo, cubo, personal, poner, grupos, apagar, aviso, estado, resumen, cubos, guion};

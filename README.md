@@ -61,6 +61,10 @@ is not `GET` or `HEAD`, module URLs (where payment gateways call back).
 **Fail-safe:** if the watcher stops, a new database table appears without triggers, or the shop is in maintenance mode,
 the cache turns itself off. New tables are repaired automatically within seconds.
 
+**Updated modules and themes:** when a CSS, JS, font or image file changes under `themes/`, `modules/` or `js/`, or
+someone clicks **Clear cache** in PrestaShop, the compressed copies are rebuilt and pages link the CSS and JS with a new
+stamp, so browsers download them again. Any `.br` or `.gz` files already on disk are not used.
+
 ## Try it on your server
 
 Use a test server or a staging copy of your shop first.

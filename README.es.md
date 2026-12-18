@@ -60,6 +60,10 @@ pago).
 **Ante un fallo, se apaga:** si el vigilante se para, aparece una tabla nueva sin disparadores o la tienda está en
 mantenimiento, la caché se desactiva sola. Las tablas nuevas se reparan automáticamente en segundos.
 
+**Módulos y temas actualizados:** cuando cambia un CSS, un JS, una fuente o una imagen de `themes/`, `modules/` o `js/`,
+o se pulsa **Limpiar caché** en PrestaShop, se renuevan las copias comprimidas y las páginas enlazan los CSS y JS con
+una marca nueva, así que el navegador los vuelve a pedir. No se usan los `.br` ni `.gz` que ya hubiera en el disco.
+
 ## Pruébala en tu servidor
 
 Empieza por un servidor de pruebas o una copia de tu tienda.

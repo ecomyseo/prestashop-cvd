@@ -9,7 +9,7 @@ $codigo = (string) file_get_contents($origen);
 $mal = 0;
 
 $funciones = "<?php\n\ndeclare(strict_types=1);\n\n";
-foreach (['condicionDeApagado', 'redesAlDia', 'catalogo', 'claseDeTabla', 'grupoAjeno', 'agrupar'] as $nombre) {
+foreach (['condicionDeApagado', 'redesAlDia', 'catalogo', 'claseDeTabla', 'grupoAjeno', 'agrupar', 'rastrear', 'selloFicheros'] as $nombre) {
     if (!preg_match('/^function ' . $nombre . '\(.*?^\}\R/ms', $codigo, $m)) {
         fwrite(STDERR, "no encuentro la función $nombre en $origen\n");
         exit(1);
@@ -17,6 +17,7 @@ foreach (['condicionDeApagado', 'redesAlDia', 'catalogo', 'claseDeTabla', 'grupo
     $funciones .= $m[0] . "\n";
 }
 
+$funciones .= "function registro(string \$texto): void\n{\n}\n";
 $carpeta = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'cvd-vigilante-' . bin2hex(random_bytes(6));
 mkdir($carpeta, 0700);
 file_put_contents($carpeta . '/funciones.php', $funciones);
@@ -62,7 +63,7 @@ if (strpos($codigo, "nginx(\$cfg, '/aviso?g=' . \$grupo);") === false
 }
 
 // Lo que /resumen cuenta lo manda el vigilante: qué falta y por qué dio la versión.
-foreach (["nginx(\$cfg, '/aviso?d=' . rawurlencode(", "nginx(\$cfg, '/v?v=' . \$version . '&m=' . \$porQue)",
+foreach (["nginx(\$cfg, '/aviso?d=' . rawurlencode(", "nginx(\$cfg, '/v?v=' . \$version . '&m=' . \$porQue . \$sello)",
     "\$porQue = implode(',', \$motivo);"] as $trozo) {
     if (strpos($codigo, $trozo) === false) {
         echo "el vigilante no manda a /resumen: $trozo\n";
@@ -183,6 +184,129 @@ if (agrupar(['datos'], $estado, 6.0, 0.0) !== ['datos']) {
 if (strpos($codigo, "\$motivo = agrupar(\$motivo, \$agrupado, \$ahora, (float) \$cfg['agrupar']);") === false) {
     echo "el bucle no llama a agrupar\n";
     ++$mal;
+}
+
+// 18/12/2026: la huella de los ficheros de módulos y temas. Un módulo actualizado seguía saliendo como estaba.
+$tienda = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'cvd-rastro-' . bin2hex(random_bytes(6));
+mkdir($tienda . '/modules/m', 0700, true);
+mkdir($tienda . '/themes/t/assets/cache', 0700, true);
+file_put_contents($tienda . '/modules/m/a.js', 'var a=1;');
+file_put_contents($tienda . '/themes/t/assets/cache/c.css', 'a{}');
+$r = [];
+$hora = 1000.0;
+$pasada = static function () use (&$r, &$hora, $tienda) {
+    $hora += 20;
+    do {
+        $h = rastrear($r, $tienda, $hora, 1.0);
+    } while ($r['pasada']);
+
+    return $h;
+};
+$igual = static function (string $que, bool $bien) use (&$mal) {
+    if (!$bien) {
+        echo "rastrear: $que\n";
+        ++$mal;
+    }
+};
+$trozos = [];
+$igual('a medio recorrer no hay huella', rastrear($trozos, $tienda, 1000.0, 0.0) === '');
+$base = $pasada();
+$igual('la primera pasada da huella', preg_match('/^[0-9a-f]{16}$/', $base) === 1);
+file_put_contents($tienda . '/modules/m/b.js', 'var b=1;');
+file_put_contents($tienda . '/themes/t/assets/cache/c.css', 'a{color:red}');
+$igual('un fichero nuevo o uno de assets/cache no la cambian', $pasada() === $base && $pasada() === $base);
+touch($tienda . '/modules/m/a.js', time() + 100);
+$igual('la fecha sola no la cambia', $pasada() === $base && $pasada() === $base);
+file_put_contents($tienda . '/modules/m/a.js', 'var a=22;');
+$igual('con cambios se espera a una pasada tranquila', $pasada() === $base);
+$otra = $pasada();
+$igual('cambiar el contenido cambia la huella', $otra !== $base && preg_match('/^[0-9a-f]{16}$/', $otra) === 1);
+rename($tienda . '/modules/m', $tienda . '/m-vieja');
+mkdir($tienda . '/modules/m', 0700);
+file_put_contents($tienda . '/modules/m/a.js', 'var a=333;');
+$pasada();
+$igual('un módulo sustituido entero también', $pasada() !== $otra);
+for ($i = 1; $i <= 31; ++$i) {
+    file_put_contents($tienda . '/modules/m/a.js', str_repeat('x', 100 + $i));
+    $antes = $pasada();
+    $despues = $pasada();
+}
+$igual('lo que cambia sin parar deja de renovar', $antes === $despues);
+// Las listas de las carpetas se recuerdan: lo que entra después también se vigila.
+$c = [];
+$mira = static function (float $cuando) use (&$c, $tienda) {
+    do {
+        $h = rastrear($c, $tienda, $cuando, 1.0);
+    } while ($c['pasada']);
+
+    return $h;
+};
+mkdir($tienda . '/modules/m/lib.js', 0700);
+file_put_contents($tienda . '/modules/m/lib.js/d.js', 'var d=1;');
+file_put_contents($tienda . '/modules/m/x.php', '<?php');
+foreach (['modules/m/lib.js', 'modules/m', 'modules', 'themes/t', 'themes'] as $d) {
+    touch($tienda . '/' . $d, time() - 100);
+}
+rastrear($c, $tienda, 100.0, 0.0);
+$c['coste'] = 100.0;
+$a = $mira(100.0);
+$igual('la primera pasada no deja una pausa larga', $c['siguiente'] === 105.0);
+$igual('de una carpeta solo se recuerda lo que se sirve y sus subcarpetas',
+    !in_array('x.php', $c['carpetas']['modules/m'][1], true) && $c['carpetas']['modules/m'][0] !== '');
+file_put_contents($tienda . '/modules/m/lib.js/d.js', 'var d=22;');
+$mira(200.0);
+$b = $mira(300.0);
+$igual('una carpeta llamada como un fichero también se recorre', $b !== $a);
+file_put_contents($tienda . '/modules/m/nuevo.js', 'var n=1;');
+$mira(400.0);
+file_put_contents($tienda . '/modules/m/nuevo.js', 'var n=22;');
+$mira(500.0);
+$igual('lo que entra en una carpeta recordada se vigila', $mira(600.0) !== $b);
+foreach (['modules/m/lib.js/d.js', 'modules/m/x.php', 'modules/m/nuevo.js'] as $f) {
+    unlink($tienda . '/' . $f);
+}
+rmdir($tienda . '/modules/m/lib.js');
+// En una tienda grande la pausa entre repasos es larga: «Limpiar caché» no la espera.
+$s = [];
+$repaso = static function (float $cuando, string $limpia) use (&$s, $tienda) {
+    do {
+        $h = rastrear($s, $tienda, $cuando, 1.0, $limpia);
+    } while ($s['pasada']);
+
+    return $h;
+};
+$antes = $repaso(5000.0, 'uno');
+$s['siguiente'] = 9000.0;
+file_put_contents($tienda . '/modules/m/a.js', 'var a=4444;');
+$igual('sin limpiar se respeta la pausa', $repaso(5040.0, 'uno') === $antes && $s['fin'] === 5000.0);
+$repaso(5040.0, 'dos');
+$igual('al limpiar la caché se repasa ya', $s['fin'] === 5040.0 && $repaso(5043.0, 'dos') !== $antes);
+rastrear($s, $tienda, 8000.0, 0.0, 'dos');
+$s['coste'] = 100.0;
+$repaso(8001.0, 'tres');
+$igual('limpiar a mitad de repaso pide otro', $s['siguiente'] === 8031.0);
+foreach (['modules/m/a.js', 'themes/t/assets/cache/c.css', 'm-vieja/a.js', 'm-vieja/b.js'] as $f) {
+    @unlink($tienda . '/' . $f);
+}
+foreach (['modules/m', 'modules', 'm-vieja', 'themes/t/assets/cache', 'themes/t/assets', 'themes/t', 'themes', ''] as $d) {
+    @rmdir($tienda . '/' . $d);
+}
+// «Limpiar caché» en la tienda (otro centinela) renueva las copias aunque ningún fichero haya cambiado.
+$limpieza = '';
+$sinLimpiar = selloFicheros('aaaa', 'uno', $limpieza);
+$igual('sin huella de ficheros no hay sello', selloFicheros('', 'uno', $limpieza) === '');
+$igual('el sello no cambia solo', preg_match('/^[0-9a-f]{16}$/', $sinLimpiar) === 1
+    && selloFicheros('aaaa', 'uno', $limpieza) === $sinLimpiar);
+$igual('con la carpeta vaciándose vale el anterior', selloFicheros('aaaa', '-', $limpieza) === $sinLimpiar
+    && selloFicheros('aaaa', '!', $limpieza) === $sinLimpiar);
+$igual('limpiar caché cambia el sello', selloFicheros('aaaa', 'dos', $limpieza) !== $sinLimpiar);
+foreach (["selloFicheros(\$cfg['huella_ficheros'] ?? '', \$actual['centinela'], \$limpieza);",
+    "\$cfg['huella_ficheros'] = rastrear(\$rastro, dirname(\$cfg['cache'], 3), \$ahora, 0.02, \$limpieza);",
+    "'ficheros' => (string) (\$cfg['huella_ficheros'] ?? ''),"] as $trozo) {
+    if (strpos($codigo, $trozo) === false) {
+        echo "el vigilante no usa la huella de los ficheros: $trozo\n";
+        ++$mal;
+    }
 }
 
 if ($mal > 0) {

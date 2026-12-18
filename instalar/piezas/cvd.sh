@@ -3569,6 +3569,9 @@ cvd_instalar() {
     decir "          proxy_temp_file_write_size 128k;"
     decir "      }"
     decir ""
+    decir "  Si algún fichero va a seguir saliendo del disco, pon en ese dominio «gzip_static off;» (y «brotli_static off;»"
+    decir "  si ese módulo está): con ellos Nginx entrega un .gz viejo aunque el fichero haya cambiado."
+    decir ""
     case ${PANEL:-} in
     plesk)
         decir "  Plesk genera ese servidor y lo rehace solo: el cambio va en «Sitios web y dominios > $CVD_HOST > Apache y nginx >"

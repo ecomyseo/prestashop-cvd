@@ -26,7 +26,7 @@ def configuracion():
     for trozo in ('map $http_accept $cvd_@N@_imgf {\n    default j;\n    "~*image/webp" w;\n}',
                   'map $cvd_@N@_imgf $cvd_@N@_acepta {\n    default "*/*";\n    w "image/webp,*/*";\n}',
                   'proxy_set_header Accept $cvd_@N@_acepta;',
-                  'proxy_cache_key "$cvd_@N@_proto|@HOST@|i4|$cvd_@N@_fich|$cvd_@N@_imgf";'):
+                  'proxy_cache_key "$cvd_@N@_proto|@HOST@|i5|$cvd_@N@_fich|$cvd_@N@_imgf$cvd_@N@_fv";'):
         if trozo not in conf:
             mal('en cvd-prestashop.conf falta: ' + trozo.split('\n')[0])
     # La copia de hojas, guiones y demás no distingue por Accept: al origen se le pide siempre lo mismo.

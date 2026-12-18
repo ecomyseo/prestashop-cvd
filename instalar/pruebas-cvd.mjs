@@ -66,6 +66,26 @@ function igual(que, sale, esperado) {
     datos.clear();
 }
 
+// 18/12/2026: la huella de los ficheros de módulos y temas, en sus claves y para el optimizador.
+{
+    const pone = (args) => cvd.poner({args, return() {}});
+    const h = (uri) => cvd.huella({uri});
+    pone({v: 'a1'});
+    igual('sin huella, la clave como estaba', h('/modules/m/a.js') + cvd.sello({}), '');
+    pone({v: 'a2', f: '0123456789abcdef'});
+    for (const uri of ['/modules/m/a.js', '/themes/x/a.css', '/js/a.js']) {
+        igual('huella en ' + uri, h(uri), '|0123456789abcdef');
+    }
+    igual('no en assets/cache, que lleva la suya en el nombre', h('/themes/x/assets/cache/a.css'), '');
+    igual('ni en las fotos', h('/img/p/1.jpg'), '');
+    pone({v: 'a3'});
+    pone({v: 'a4', f: 'NO|vale'});
+    igual('sin huella o con una mala se queda la anterior', cvd.sello({}), '0123456789abcdef');
+    pone({v: 'a5', f: 'fedcba9876543210'});
+    igual('otra huella, otra clave', h('/js/a.js'), '|fedcba9876543210');
+    datos.clear();
+}
+
 // Etiquetas de campaña: fuera de la dirección de la copia, salvo las que lee PHP.
 for (const [llega, sale] of [
     ['/19-jamones', '/19-jamones'],

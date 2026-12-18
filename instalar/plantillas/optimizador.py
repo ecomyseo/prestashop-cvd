@@ -619,6 +619,9 @@ def critico(piezas, criterio, base, maquina):
 ETIQUETA = re.compile(r'<([a-zA-Z][a-zA-Z0-9:-]*)((?:[^>"\']|"[^"]*"|\'[^\']*\')*)>')
 ATRIBUTO = re.compile(r'([^\s=/>"\']+)(?:\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>"\']+)))?')
 GUION = re.compile(r'<script\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*)>(.*?)</script\s*>', re.S | re.I)
+# Para «sellar»: las etiquetas <link> y lo que se puede sellar (guiones y hojas de módulos y tema).
+ENLACE = re.compile(r'<link\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>', re.I)
+SELLABLE = re.compile(r'/(themes|modules|js)/.*\.(css|js)$')
 CADENA_JS = re.compile(r'"((?:[^"\\\n]|\\.)*)"|\'((?:[^\'\\\n]|\\.)*)\'|`((?:[^`\\]|\\.)*)`', re.S)
 PALABRA = re.compile(r'-?[A-Za-z_][\w-]*')
 
@@ -985,6 +988,7 @@ class Pagina:
         self.hechos, self.aplazados, self.diferir, self.precargas = [], 0, False, []
         self.prerender, self.fueras = prerender, 0
         self.barreras, self.heroe = [], None
+        self.sello, self.sellados = '', 0
 
     def hojas(self, html):
         """Las hojas que paran el pintado: (posición, etiqueta, dirección)."""
@@ -1465,14 +1469,58 @@ class Pagina:
         self.hechos.append('guardia')
         return html[:primero] + GUARDIA.replace('@F@', str(self.fueras)) + html[primero:]
 
-    def arreglar(self, html, csp=''):
-        if ('data-cvd-critico' in html or 'data-cvd-cargador' in html or 'data-cvd-guardia' in html or csp.strip()
-                or CSP_EN_PAGINA.search(html)):
+    def sellar(self, html):
+        """18/12/2026: «?v=» con la huella de los ficheros a los guiones y hojas propios de módulos y tema que van sin
+        parámetros. Con «un año» en el .htaccess, el navegador que ya los tiene no vuelve a preguntar por ellos: solo una
+        dirección nueva le hace bajar el módulo actualizado."""
+        if not self.sello:
             return html
+
+        def poner(etiqueta):
+            atr = atributos(re.sub(r'^<\w+', '', etiqueta[:-1]))
+            # Un módulo ES pedido con dos direcciones se ejecuta dos veces; con «integrity» no se toca nada.
+            if ('integrity' in atr or atr.get('type', '').strip().lower() == 'module'
+                    or 'modulepreload' in atr.get('rel', '').lower()):
+                return etiqueta
+            partes, pos = [], 0
+            for a in ATRIBUTO.finditer(etiqueta):
+                grupo = next((i for i in (2, 3, 4) if a.group(i) is not None), 0)
+                if not grupo or a.group(1).lower() not in ('src', 'href', 'data-cvd-diferido'):
+                    continue
+                valor = a.group(grupo).strip()
+                url = urljoin('https://%s/' % self.maquina, valor)
+                if ('?' in valor or '#' in valor or not _mismo_sitio(url, self.maquina)
+                        or not SELLABLE.search(urlsplit(url).path) or '/assets/cache/' in url):
+                    continue
+                corte = a.start(grupo) + len(a.group(grupo).rstrip())
+                partes += [etiqueta[pos:corte], '?v=f' + self.sello]
+                pos = corte
+                self.sellados += 1
+            return ''.join(partes) + etiqueta[pos:]
+
+        def tramo(texto):
+            return ENLACE.sub(lambda m: poner(m.group(0)), texto)
+
+        partes, pos = [], 0
+        for m in _guiones(html):
+            cierre = m.start(2) - m.start()
+            partes += [tramo(html[pos:m.start()]), poner(m.group(0)[:cierre]), m.group(0)[cierre:]]
+            pos = m.end()
+        partes.append(tramo(html[pos:]))
+        if self.sellados:
+            self.hechos.append('sello %d' % self.sellados)
+        return ''.join(partes)
+
+    def arreglar(self, html, csp=''):
+        if 'data-cvd-critico' in html or 'data-cvd-cargador' in html or 'data-cvd-guardia' in html:
+            return html
+        if csp.strip() or CSP_EN_PAGINA.search(html):
+            return self.sellar(html)
         self.diferir = self.tras_pintado and _fin_cuerpo(html) >= 0
         html = self.imagen(self.fuentes(self.abajo(self.estilos(self.en_linea(self.prioridad(html))))))
         html = self.cargador(self.barrera(self.aplazar(self.fuera(html))))
-        return self.guardia(self.reservar(html))
+        # Lo último: lo de antes reconoce los ficheros por su dirección sin parámetros.
+        return self.sellar(self.guardia(self.reservar(html)))
 
 # ------------------------------------------------------------------------------------------------ el servidor
 
@@ -1492,6 +1540,11 @@ class Traer:
         self.origen, self.borde, self.maquina = origen, borde, maquina
         self.vale, self.tope, self.peso = vale, tope, 0
         self.guardado, self.cerrojo = OrderedDict(), threading.Lock()
+
+    def olvidar(self):
+        with self.cerrojo:
+            self.guardado.clear()
+            self.peso = 0
 
     def __call__(self, url, aceptar, borde=False):
         clave = (url, aceptar, borde)
@@ -1552,6 +1605,13 @@ class Optimizador(BaseHTTPRequestHandler):
         self.hechos, self._enviado = None, False
         cabeceras = {n: v for n, v in self.headers.items() if n.lower() not in SALTOS and n.lower() != 'accept-encoding'}
         cabeceras['Accept-Encoding'] = 'identity'
+        sello = self.headers.get('X-Cvd-Ficheros') or ''
+        self.sello = sello if re.fullmatch(r'[0-9a-f]{8,32}', sello) else ''
+        if self.sello and self.sello != self.server.sello:
+            # Ha cambiado un módulo o el tema: lo recordado de sus ficheros y de las medidas ya no vale.
+            self.server.sello = self.sello
+            self.server.traer.olvidar()
+            MEDIDAS.clear()
         largo = int(self.headers.get('Content-Length') or 0)
         cuerpo = self.rfile.read(largo) if largo else None
         conexion = http.client.HTTPConnection(*self.server.origen, timeout=300)
@@ -1584,6 +1644,7 @@ class Optimizador(BaseHTTPRequestHandler):
                 antes = time.monotonic()
                 pagina = Pagina(self.server.maquina, self.server.traer, self.server.imagen_max, self.server.tras_pintado,
                                 self.server.prerender)
+                pagina.sello = self.sello
                 html = datos.decode('utf-8', 'surrogateescape')
                 nuevo = pagina.arreglar(html, csp).encode('utf-8', 'surrogateescape')
                 if pagina.hechos:
@@ -1664,6 +1725,7 @@ def main():
     servidor = Servidor(direccion(os.environ.get('CVD_ESCUCHA', '127.0.0.1:8098')), Optimizador)
     servidor.origen, servidor.maquina, servidor.traer, servidor.imagen_max = traer.origen, maquina, traer, imagen_max
     servidor.tras_pintado, servidor.prerender = tras_pintado, prerender
+    servidor.sello = ''
     procesos = procesos_a_usar(os.environ.get('CVD_OPT_PROCESOS', 'auto'))
     if procesos > 1:
         supervisar(servidor, procesos)

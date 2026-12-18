@@ -75,6 +75,8 @@ $cfg = [
     // Geolocalización: la base de IP y el fichero donde está apuntado de qué base salió la lista que lleva Nginx.
     'geo_base' => (string) getenv('CVD_GEO_BASE'),
     'geo_huella' => (string) getenv('CVD_GEO_HUELLA'),
+    // Mirar si cambian los ficheros de módulos y temas (0 para no hacerlo).
+    'rastrear' => getenv('CVD_FICHEROS') !== '0',
 ];
 if (!preg_match('/^[A-Za-z0-9_]{1,64}$/', $cfg['esquema']) || !preg_match('/^[A-Za-z0-9_]{0,32}$/', $cfg['prefijo'])) {
     fwrite(STDERR, "CVD_ESQUEMA_CVD o CVD_PREFIJO no válido\n");
@@ -312,6 +314,21 @@ function centinela(array $cfg): string
 }
 
 /**
+ * La huella que Nginx pone en las claves de los ficheros de módulos y temas: la de su contenido y la del último «limpiar
+ * caché» de la tienda (PrestaShop vacía var/cache/prod y el centinela se repone con otro valor). Así ese botón renueva
+ * también las copias br, gzip y sin comprimir. Mientras la carpeta falta o no se puede escribir, vale el centinela
+ * anterior.
+ */
+function selloFicheros(string $huella, string $centinela, string &$limpieza): string
+{
+    if ($centinela !== '-' && $centinela !== '!') {
+        $limpieza = $centinela;
+    }
+
+    return $huella === '' ? '' : substr(md5($huella . '|' . $limpieza), 0, 16);
+}
+
+/**
  * Pide a root que rehaga los disparadores dejando el fichero CVD_REPARAR (lo vigila cvd-disparadores-<n>.path). El
  * servicio de root no lee lo que lleva dentro: solo pregunta al vigilante y repara si de verdad falta algo.
  */
@@ -343,7 +360,142 @@ function firma(PDO $pdo, array $cfg, string $tablas): array
         'etiquetas' => $etiquetas === false ? '-' : $etiquetas,
         'centinela' => centinela($cfg),
         'tablas' => $tablas,
+        // Los ficheros de módulos y temas que sirve Nginx (ver rastrear).
+        'ficheros' => (string) ($cfg['huella_ficheros'] ?? ''),
     ];
+}
+
+/**
+ * 18/12/2026: huella de los ficheros que sirven los módulos y el tema. Cambia cuando uno que ya existía cambia de
+ * contenido (subir un módulo, editar el tema). Uno nuevo o borrado no la cambia: su dirección no tiene copia vieja que
+ * renovar, y así las fotos que suben los clientes no obligan a renovar nada. Trabaja a trozos de «presupuesto» segundos
+ * para no dejar a Nginx sin latido. Devuelve '' hasta acabar la primera pasada.
+ *
+ * Antes solo se miraban la base de datos y la caché de PrestaShop: un módulo actualizado seguía saliendo como estaba.
+ */
+function rastrear(array &$r, string $raiz, float $ahora, float $presupuesto = 0.02, string $limpieza = ''): string
+{
+    $r += ['huella' => '', 'pila' => [], 'conocidos' => [], 'cambiados' => [], 'veces' => [], 'siguiente' => 0.0,
+        'pasada' => false, 'coste' => 0.0, 'hallados' => 0, 'desde' => 0.0,
+        'limpieza' => '', 'fin' => 0.0, 'repetir' => false, 'carpetas' => []];
+    $servido = '/\.(css|js|mjs|svg|woff2?|ttf|otf|eot|ico|gif|webp|avif|jpe?g|png)$/i';
+    // «Limpiar caché» (también al instalar o actualizar un módulo) no espera a que acabe la pausa: como mucho 30 s
+    // desde el repaso anterior y, si hay uno en marcha, otro detrás.
+    if ($limpieza !== $r['limpieza']) {
+        if ($r['limpieza'] !== '') {
+            $r['siguiente'] = min($r['siguiente'], $r['fin'] + 30);
+            $r['repetir'] = $r['pasada'];
+        }
+        $r['limpieza'] = $limpieza;
+    }
+    if (!$r['pasada']) {
+        if ($ahora < $r['siguiente']) {
+            return $r['huella'];
+        }
+        $r['pila'] = ['themes', 'modules', 'js'];
+        $r['pasada'] = true;
+        $r['coste'] = 0.0;
+        $r['hallados'] = 0;
+    }
+    $inicio = microtime(true);
+    clearstatcache();
+    while ($r['pila'] !== [] && microtime(true) - $inicio < $presupuesto) {
+        $ruta = array_pop($r['pila']);
+        $entero = $raiz . '/' . $ruta;
+        if (($datos = @stat($entero)) === false) {
+            continue;
+        }
+        if (($datos['mode'] & 0170000) === 0040000) {
+            // Ni las cachés ni lo que PrestaShop junta con la huella en el nombre; el tope corta un enlace en bucle.
+            if (preg_match('#(^|/)(cache|tmp|logs|node_modules|\.git)$#', $ruta) || substr_count($ruta, '/') > 20) {
+                continue;
+            }
+            // La lista de una carpeta que no se ha tocado no se vuelve a leer, y de ella solo se miran las subcarpetas y
+            // los ficheros que se sirven: por los PHP, que son la mayoría, ni se pregunta.
+            $marca = $datos['ino'] . '.' . $datos['mtime'] . '.' . $datos['ctime'];
+            $lista = $r['carpetas'][$ruta] ?? null;
+            if ($lista === null || $lista[0] !== $marca) {
+                $hijos = [];
+                foreach (@scandir($entero, SCANDIR_SORT_NONE) ?: [] as $nombre) {
+                    if ($nombre !== '.' && $nombre !== '..'
+                        && (preg_match($servido, $nombre) || is_dir($entero . '/' . $nombre))) {
+                        $hijos[] = $nombre;
+                    }
+                }
+                // Una carpeta recién tocada puede volver a cambiar en el mismo segundo: la próxima vez se relee.
+                $lista = [$datos['mtime'] < time() - 2 ? $marca : '', $hijos];
+                $r['carpetas'][$ruta] = $lista;
+            }
+            foreach ($lista[1] as $nombre) {
+                $r['pila'][] = $ruta . '/' . $nombre;
+            }
+            continue;
+        }
+        if (!preg_match($servido, $ruta)) {
+            continue;
+        }
+        // Con «ctime»: un descompresor o un FTP pueden conservar la fecha de modificación.
+        $marca = $datos['mtime'] . '.' . $datos['ctime'] . '.' . $datos['size'];
+        $antes = $r['conocidos'][$ruta] ?? null;
+        if ($antes !== null && $antes[0] === $marca) {
+            continue;
+        }
+        $hash = $datos['size'] <= 5242880 ? @md5_file($entero) : false;
+        $hash = $hash === false ? $marca : $hash;
+        $r['conocidos'][$ruta] = [$marca, $hash];
+        if ($antes === null || $antes[1] === $hash) {
+            continue;
+        }
+        // Un fichero que un módulo reescribe sin parar no puede tener los estáticos renovándose todo el día.
+        $veces = array_filter($r['veces'][$ruta] ?? [], static function ($t) use ($ahora) {
+            return $ahora - $t < 3600;
+        });
+        $veces[] = $ahora;
+        $r['veces'][$ruta] = $veces;
+        if (count($veces) > 30) {
+            if (count($veces) === 31) {
+                registro('atención: ' . $ruta . ' cambia sin parar; sus cambios ya no renuevan los estáticos');
+            }
+            continue;
+        }
+        $r['cambiados'][$ruta] = $hash;
+        ++$r['hallados'];
+    }
+    $r['coste'] += microtime(true) - $inicio;
+    if ($r['pila'] !== []) {
+        return $r['huella'];
+    }
+    $r['pasada'] = false;
+    $r['fin'] = $ahora;
+    // Entre pasadas, al menos treinta veces lo que ha costado la última (un 3 % de un núcleo como mucho). La
+    // primera lee además el contenido de todo: su coste no dice nada de las siguientes.
+    $r['siguiente'] = $ahora + ($r['huella'] === '' ? 5.0 : max(5.0, 30 * $r['coste']));
+    if ($r['huella'] === '') {
+        ksort($r['conocidos']);
+        $todo = '';
+        foreach ($r['conocidos'] as $ruta => $dato) {
+            $todo .= $ruta . ':' . $dato[1] . "\n";
+        }
+        $r['huella'] = substr(md5($todo), 0, 16);
+        registro(sprintf('ficheros de módulos y temas: %d en %.0f ms', count($r['conocidos']), $r['coste'] * 1000));
+    } elseif ($r['cambiados'] !== []) {
+        $r['desde'] = $r['desde'] ?: $ahora;
+        if ($r['hallados'] > 0 && $ahora - $r['desde'] < 60) {
+            // Una subida a medias: se espera a una pasada sin cambios (un minuto como mucho).
+            $r['siguiente'] = $ahora + 2;
+        } else {
+            registro('ficheros cambiados: ' . count($r['cambiados']) . ' (' . implode(', ', array_slice(array_keys($r['cambiados']), 0, 3)) . ')');
+            $r['huella'] = substr(md5($r['huella'] . serialize($r['cambiados'])), 0, 16);
+            $r['cambiados'] = [];
+            $r['desde'] = 0.0;
+        }
+    }
+    if ($r['repetir']) {
+        $r['repetir'] = false;
+        $r['siguiente'] = min($r['siguiente'], $ahora + 30);
+    }
+
+    return $r['huella'];
 }
 
 /**
@@ -463,6 +615,9 @@ $ultimaRevision = 0.0;
 $ultimoDiccionario = 0.0;
 $medida = false;
 $pausa = false;
+// Los ficheros de módulos y temas: lo recorrido, su huella y el último «limpiar caché» visto.
+$rastro = [];
+$limpieza = '';
 // Grupos de productos: lo último que se le dio a Nginx, y el eco pendiente.
 $visto = [];
 $cn = 0;
@@ -565,6 +720,10 @@ while (true) {
                 $pedido = null;
             }
         }
+        if ($cfg['rastrear'] && $cfg['prestashop']) {
+            // La raíz de la tienda, tres carpetas por encima de var/cache/prod.
+            $cfg['huella_ficheros'] = rastrear($rastro, dirname($cfg['cache'], 3), $ahora, 0.02, $limpieza);
+        }
         if ($sano && !$pausa) {
             $actual = firma($pdo, $cfg, $tablas);
             $motivo = [];
@@ -648,7 +807,9 @@ while (true) {
                     $visto = cubos($pdo, $cfg);
                 }
             }
-            if ($ahora - $ultimoLatido >= 1.0 && nginx($cfg, '/v?v=' . $version . '&m=' . $porQue)) {
+            $sello = selloFicheros($cfg['huella_ficheros'] ?? '', $actual['centinela'], $limpieza);
+            $sello = $sello === '' ? '' : '&f=' . $sello;
+            if ($ahora - $ultimoLatido >= 1.0 && nginx($cfg, '/v?v=' . $version . '&m=' . $porQue . $sello)) {
                 $ultimoLatido = $ahora;
             }
         }

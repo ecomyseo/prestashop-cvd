@@ -1646,7 +1646,7 @@ else
     no "borde: sus reglas fallan"
 fi
 PHP_SQLITE=''
-for p in "$PHP_PRUEBA" /c/dev-tools/php/php-8.3/php.exe; do
+for p in "$PHP_PRUEBA" /d/dev-tools/php/php-8.3/php.exe; do
     if [ -n "$p" ] && "$p" -r 'exit(class_exists("PDO") && in_array("sqlite", PDO::getAvailableDrivers(), true) ? 0 : 1);' \
         > /dev/null 2>&1; then
         PHP_SQLITE=$p
@@ -2381,6 +2381,13 @@ if grep -q 'decir "          proxy_buffer_size 64k;"' "$AQUI/piezas/cvd.sh" &&
 else
     no "al paso público del instalador o del LEEME le falta proxy_buffer_size"
 fi
+# 18/12/2026: con los ficheros saliendo del disco, gzip_static daba .gz de hace un año a los navegadores.
+if grep -q 'decir ".*«gzip_static off;»' "$AQUI/piezas/cvd.sh" &&
+    sed -n '/El último paso es tuyo/,/Permisos de MariaDB/p' "$AQUI/LEEME.md" | grep -q 'gzip_static off;'; then
+    si "el paso público avisa de apagar los precomprimidos del disco"
+else
+    no "al paso público del instalador o del LEEME le falta «gzip_static off;»"
+fi
 if r=$(prueba_opciones 2>&1); then
     si "al instalar encima se avisa de las opciones de la vez anterior que faltan"
 else
@@ -2924,7 +2931,7 @@ fi
 prueba_clave_ficheros() (
     mal() { echo "$*"; exit 1; }
     C="$AQUI/plantillas/cvd-prestashop.conf"
-    claves=$(tr -d '\r' < "$C" | grep 'proxy_cache_key .*|\(f\|i4\)|')
+    claves=$(tr -d '\r' < "$C" | grep 'proxy_cache_key .*|\(f2\|i5\)|')
     [ "$(printf '%s\n' "$claves" | grep -c '|\$cvd_@N@_fich|')" = 2 ] || mal "las claves de ficheros e imágenes no usan la dirección limpia: $claves"
     r=$(tr -d '\r' < "$C" | awk '
         /^    location / { fuera = 1 }
@@ -2937,6 +2944,15 @@ prueba_clave_ficheros() (
         END { if (n != 3) print "esperaba 3 locations de un mes y hay " n + 0 }')
     [ -z "$r" ] || mal "$r"
     grep -q '\[VALIDEZ_FICHEROS\]="\$CVD_VALIDEZ_FICHEROS"' "$AQUI/piezas/cvd.sh" || mal "nadie rellena @VALIDEZ_FICHEROS@"
+    # 18/12/2026: un módulo actualizado seguía saliendo como estaba («un año, immutable» del .htaccess y claves fijas).
+    [ "$(printf '%s\n' "$claves" | grep -c '\$cvd_@N@_fv";')" = 2 ] || mal "las claves no llevan la huella de los ficheros"
+    tr -d '\r' < "$C" | grep -A3 'proxy_pass http://\$cvd_@N@_img;' | grep -q 'add_header Cache-Control \$cvd_@N@_cc_origen always;' ||
+        mal "el compresor deja pasar las vidas largas del origen"
+    tr -d '\r' < "$C" | grep -q 'proxy_set_header X-Cvd-Ficheros \$cvd_@N@_sello;' || mal "el optimizador no recibe la huella"
+    # 18/12/2026: en disco hay .br y .gz viejos que ya no son su original; cvd pide el original sin comprimir.
+    tr -d '\r' < "$C" | awk '/^    listen @COMPRESOR@;/{d=1} d&&/^server \{/{d=0} d' | grep -q 'proxy_set_header Accept-Encoding "";' ||
+        mal "el compresor puede recibir del origen un .br o .gz precomprimido"
+    ! tr -d '\r' < "$C" | grep -qE '^[^#]*(gzip_static|brotli_static)[[:space:]]+(on|always)' || mal "cvd sirve precomprimidos del disco"
 )
 if r=$(prueba_clave_ficheros 2>&1); then
     si "una sola copia por fichero y versión, y un mes para lo que lleva el contenido en el nombre"

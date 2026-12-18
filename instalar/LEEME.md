@@ -295,6 +295,22 @@ dirección no crean otra copia. Lo que lleva el contenido en el nombre (los comb
 producto) vive un mes en el borde. **Si regeneras las miniaturas, vacía la carpeta de caché del borde** (`--cache-dir`),
 porque las direcciones no cambian.
 
+### Cuando cambia un fichero de un módulo o del tema
+
+El vigilante mira los CSS, JS, fuentes e imágenes de `themes/`, `modules/` y `js/` y compara su contenido. Cuando uno
+cambia, o cuando en PrestaShop se pulsa **Limpiar caché**, se renuevan las copias br, gzip y sin comprimir, y las
+páginas enlazan esos CSS y JS con una marca nueva (`?v=f…`) para que el navegador los vuelva a pedir. No hace falta
+tocar el módulo ni vaciar nada a mano. Se apaga con `CVD_FICHEROS=0` en la unidad del vigilante.
+
+El «un año, immutable» que muchas tiendas ponen en su `.htaccess` no se respeta para lo que va sin versión en la
+dirección: con él, una copia vieja duraba un año.
+
+**Ficheros precomprimidos.** Muchas tiendas arrastran `.br` y `.gz` generados hace años junto a sus CSS y JS, que ya no
+coinciden con el original. Lo que pasa por el borde no los usa: cvd pide siempre el original sin comprimir y lo comprime
+él. Pero si el servidor público sigue sirviendo los ficheros desde el disco con `gzip_static` o `brotli_static`
+encendido, el navegador **sí** recibe la versión vieja: hay que apagarlo en ese dominio (ver «El último paso es tuyo»).
+cvd no borra esos ficheros.
+
 ### Límite de páginas nuevas por IP
 
 Pedir direcciones sin copia es lo que cuesta PHP. `--limite-fallos=20` deja a cada IP 20 páginas **sin copia** por
@@ -530,7 +546,10 @@ location / {
 
 Ese bloque sustituye también a los que servían imágenes, CSS y JS desde el disco: todo pasa por el borde, que es quien
 los comprime, los convierte a WebP y les pone la caché del navegador. Si se dejan saliendo del disco, la tienda funciona
-igual, pero sin esas tres cosas. `X-Forwarded-Proto` es imprescindible: sin él, una tienda con HTTPS contesta a todo con
+igual, pero sin esas tres cosas, y en ese caso hay que poner en el dominio `gzip_static off;` (y `brotli_static off;`
+si ese módulo está): con ellos encendidos Nginx entrega el `.gz` que encuentre junto al fichero aunque sea de hace un
+año. Con `open_file_cache`, además, `open_file_cache_valid 1s;` evita que siga dando el fichero anterior tras un
+cambio. `X-Forwarded-Proto` es imprescindible: sin él, una tienda con HTTPS contesta a todo con
 una redirección. Los dos búferes también: sin ellos, entrar en una cuenta puede dar un 502 (`upstream sent too big
 header` en el registro de errores), porque PrestaShop manda cabeceras grandes. `X-Real-IP $remote_addr` también: el
 borde cree la `X-Real-IP` que le llega desde `127.0.0.1`, y sin esa línea pasaría la que haya escrito el visitante.
