@@ -1169,6 +1169,13 @@ prueba_fichas() (
     }
     cvd_leer_tienda() {
         [ ! -e "$T/sql-falla" ] || return 1
+        # La consulta de los enlaces sin número: cuántos productos se llaman así («liquidacion» es el único).
+        case "$*" in
+        *"COUNT(*)"*)
+            case "$*" in *"'liquidacion'"*) echo 1 ;; *) echo 0 ;; esac
+            return 0
+            ;;
+        esac
         cat "$T/filas"
     }
     printf '1\tcamiseta-azul\n2\tpantalon\n3\tzapatilla\n4\tcafé\n12\t12-en-1\n' > "$T/filas"
@@ -1189,7 +1196,10 @@ prueba_fichas() (
     CVD_NCUBOS=64
     cvd_mirar_cubos http://127.0.0.1:8081 > /dev/null
     [ "$CVD_NCUBOS" = 64 ] || mal "grupos: con fichas buenas hay grupos"
-    for mala in /es/ofertas/liquidacion.html /es/1-pipas.html /es/100-pipas.html; do
+    # 18/12/2026: un enlace sin número que no es ningún producto apagaba los grupos en toda la tienda.
+    pagina "${buenas[@]}" /es/blog/category/sample-category.html
+    mirar || mal "grupos: un enlace que no es de ningún producto apaga los grupos"
+    for mala in /es/ofertas/liquidacion.html /es/ofertas/liquidacion-2.html /es/o%27hara.html /es/1-pipas.html /es/100-pipas.html; do
         pagina "${buenas[@]}" "$mala"
         if mirar; then mal "grupos: $mala no lleva el número de su producto"; fi
     done
@@ -1508,9 +1518,9 @@ prueba_borde_pintado() (
         [ "$(sed -n "$((php + 1)),$((php + 3))p" "$T/cvd.conf" | tr -s ' ' | tr '\n' '|')" = ' error_page 418 = @cvd_prueba_directa;| return 418;| }|' ] ||
             mal "borde: la ubicación de «.php/» no va directa: $(sed -n "$php,$((php + 3))p" "$T/cvd.conf")"
         for u in /modules/m/ajax.php/x.css /index.php/a.jpg /admin1/index.php/sell/catalog; do
-            printf '%s\n' "$u" | grep -iP '\.php/' > /dev/null || mal "borde: «$u» no entra en la ubicación de «.php/»"
+            printf '%s\n' "$u" | LC_ALL=C.UTF-8 grep -iP '\.php/' > /dev/null || mal "borde: «$u» no entra en la ubicación de «.php/»"
         done
-        printf '%s\n' /modules/m/x.css /themes/t/a.php.css | grep -iP '\.php/' > /dev/null &&
+        printf '%s\n' /modules/m/x.css /themes/t/a.php.css | LC_ALL=C.UTF-8 grep -iP '\.php/' > /dev/null &&
             mal "borde: un fichero normal entra en la ubicación de «.php/»"
         # Las tres ubicaciones con caché sin cuerpo ni X-Forwarded-For del visitante; la directa, tal como llega.
         [ "$(grep -c '^        proxy_pass_request_body off;' "$T/cvd.conf")" = 3 ] ||
@@ -1779,7 +1789,7 @@ prueba_njs() (
     carrito_js=$T/carrito.js
     ! command -v cygpath > /dev/null 2>&1 || carrito_js=$(cygpath -m "$carrito_js")
     SUST=([N]=prueba [CUBOS]=64 [IDIOMAS]='es|en' [COOKIES]='st_list_grid|vista' [FECHA]="$(hoy)"
-        [CARRITO]=no [CARRITO_JS]="$carrito_js" [RESPALDO]=0 [CAMPANAS]=compartidas)
+        [CARRITO]=no [CARRITO_JS]="$(cygpath -m "$T" 2>/dev/null || echo "$T")/carrito.js" [RESPALDO]=0 [CAMPANAS]=compartidas)
     BLOQUE=()
     rellenar "$PLANTILLAS/cvd.js" "$T/cvd.mjs"
     node "$AQUI/pruebas-cvd.mjs" "$T/cvd.mjs" || exit 1
@@ -2972,6 +2982,91 @@ prueba_clave_interna() (
     # 09/12/2026, ea-nginx: el «logger» conserva los puertos tras quitar una instancia; cvd los suelta reiniciando Nginx.
     ( declare -F cvd_soltar_puertos >/dev/null && cvd_soltar_puertos ) || mal "falta cvd_soltar_puertos (puertos que ea-nginx conserva)"
     grep -q 'cvd_soltar_puertos \$puertos' "$AQUI/piezas/cvd.sh" || mal "cvd_quitar_instancia no suelta los puertos de ea-nginx"
+    # 12/12/2026: reiniciar Nginx corta todas las webs: solo con --reiniciar-nginx y por un puerto que se sabe que es de
+    #     esta instancia; sin datos, o si lo tiene otro (otra IP, otro programa, otra configuración, otro Nginx), no.
+    (
+        reinicios=$T/reinicios avisos=$T/avisos
+        sleep() { :; }
+        bien() { :; }
+        aviso() { echo "$*" >> "$avisos"; }
+        systemctl() { [ "$1" != restart ] || echo "$*" >> "$reinicios"; }
+        nginx() { [ "$1" != -T ] || { [ "$ng_conf" != falla ] && echo "$ng_conf"; }; }
+        cvd_pid_del_nginx() { [ "$1" = 11 ]; }
+        # ss: lo que hay antes del reinicio en $ss_antes y lo que hay después en $ss_despues.
+        ss() {
+            local v=$ss_antes
+            [ "$ss_antes" != falla ] || return 1
+            [ ! -s "$reinicios" ] || v=$ss_despues
+            if [ "$1" = -ltnH ]; then
+                [ "${inventario:-}" != previo ] || return 1
+                if [ "${inventario:-}" = posterior ] && [ -s "$reinicios" ]; then return 1; fi
+            fi
+            [ -z "$v" ] || printf '%s\n' "$v"
+        }
+        l() { printf 'LISTEN 0 511 %s 0.0.0.0:* users:(("%s",pid=%s,fd=5))' "$1" "$2" "${3:-11}"; }
+        # caso: se limpia, se llama y se mira cuántos reinicios y si ha avisado.
+        caso() { # nombre reinicios avisa(si|no)
+            : > "$reinicios"
+            : > "$avisos"
+            cvd_soltar_puertos 9
+            [ "$(wc -l < "$reinicios")" -eq "$2" ] || { echo "$1: reinicios $(wc -l < "$reinicios")"; exit 1; }
+            if [ "$3" = si ]; then
+                [ -s "$avisos" ] || { echo "$1: no avisa"; exit 1; }
+            else
+                [ ! -s "$avisos" ] || { echo "$1: avisa $(cat "$avisos")"; exit 1; }
+            fi
+        }
+        ng_conf='listen 127.0.0.1:8;' ss_despues=''
+        OPT=([reiniciar-nginx]=1)
+        ss_antes=$(l 127.0.0.1:9 php-fpm8.1)
+        caso "lo tiene php-fpm" 0 si
+        ss_antes='LISTEN 0 511 127.0.0.1:9 0.0.0.0:*'
+        caso "sin datos del proceso" 0 si
+        ss_antes=falla
+        caso "ss falla" 0 si
+        ss_antes=$(l 192.0.2.1:9 nginx)
+        caso "nginx en otra IP" 0 no
+        ss_antes=$(l 192.0.2.1:9 nginx; echo; l 127.0.0.1:9 php-fpm8.1)
+        caso "nginx en otra IP y php-fpm en la nuestra" 0 si
+        ss_antes=$(l 127.0.0.1:9 nginx 22)
+        caso "otro Nginx" 0 si
+        ss_antes=$(l 127.0.0.1:9 nginx)
+        ng_conf='    listen 127.0.0.1:9;'
+        caso "otra configuración lo usa" 0 si
+        ng_conf='server { listen 127.0.0.1:9; }'
+        caso "escucha en la misma línea" 0 si
+        ng_conf=$'server { listen\n "127.0.0.1:9"; }'
+        caso "escucha entre comillas y con salto" 0 si
+        ng_conf=falla
+        caso "nginx -T falla" 0 si
+        ng_conf='listen 127.0.0.1:99;'
+        ss_antes=''
+        caso "no escucha nadie" 0 no
+        ss_antes=$(l 127.0.0.1:9 nginx; echo; l '*:80' nginx; echo; l '[::]:443' nginx)
+        ss_despues=$(l '*:80' nginx; echo; l '[::]:443' nginx)
+        OPT=()
+        caso "sin --reiniciar-nginx" 0 si
+        grep -q 'systemctl restart nginx' "$avisos" || { echo "no dice cómo reiniciar"; exit 1; }
+        OPT=([reiniciar-nginx]=1)
+        inventario=previo
+        caso "falla el inventario previo" 0 si
+        inventario=posterior
+        caso "falla el inventario posterior" 1 si
+        inventario=''
+        caso "con --reiniciar-nginx" 1 no
+        ss_despues=$(l '[::]:443' nginx)
+        caso "una web no vuelve" 1 si
+        grep -qF '*:80' "$avisos" || { echo "no nombra la dirección perdida"; exit 1; }
+        ss_despues=$ss_antes
+        caso "el puerto sigue abierto" 1 si
+    ) > "$T/casos" || mal "cvd_soltar_puertos: $(cat "$T/casos")"
+    [[ " $(OPT=([reiniciar-nginx]=1 [sin-jit]=1); opciones_usadas) " = ' sin-jit ' ]] || mal "reiniciar-nginx se guarda como opción de la instalación"
+    grep -qw 'reiniciar-nginx' <<<"$(awk '/^for k in/,/; do$/' "$AQUI/optimizar.sh")" || mal "optimizar.sh no conoce --reiniciar-nginx"
+    # 12/12/2026: --sin-uso con un número enorme pasaba la validación y Nginx rechazaba la configuración ya a medias.
+    ( cvd_tiempo_valido 30d && cvd_tiempo_valido 0 && cvd_tiempo_valido 3650d && cvd_tiempo_valido 60s &&
+        ! cvd_tiempo_valido 999999999999999999999d && ! cvd_tiempo_valido 3651d && ! cvd_tiempo_valido 1w &&
+        ! cvd_tiempo_valido '' ) || mal "cvd_tiempo_valido deja pasar un tiempo que Nginx rechaza (o rechaza uno bueno)"
+    grep -qF 'cvd_tiempo_valido "$CVD_SIN_USO"' "$AQUI/piezas/cvd.sh" || mal "--sin-uso no se valida con cvd_tiempo_valido"
     # 09/12/2026, cPanel: los php.ini de ea-php traen allow_url_fopen apagado y el vigilante habla con Nginx con file_get_contents.
     grep -qE '^ExecStart=@PHP@ .*-d allow_url_fopen=1 ' "$PLANTILLAS/cvd-vigilante.service" || mal "la unidad del vigilante no enciende allow_url_fopen"
     ETC_DIR=$T NGINX_CONFD=$T CVD_N=t1

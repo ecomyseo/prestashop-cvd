@@ -9,7 +9,7 @@ $codigo = (string) file_get_contents($origen);
 $mal = 0;
 
 $funciones = "<?php\n\ndeclare(strict_types=1);\n\n";
-foreach (['condicionDeApagado', 'redesAlDia', 'catalogo', 'claseDeTabla', 'grupoAjeno', 'agrupar', 'rastrear', 'selloFicheros'] as $nombre) {
+foreach (['condicionDeApagado', 'redesAlDia', 'catalogo', 'claseDeTabla', 'grupoAjeno', 'agrupar', 'nginx', 'firma', 'centinela', 'contadorPrecios', 'revisarCalendario', 'avisarCubos', 'rastrear', 'selloFicheros'] as $nombre) {
     if (!preg_match('/^function ' . $nombre . '\(.*?^\}\R/ms', $codigo, $m)) {
         fwrite(STDERR, "no encuentro la función $nombre en $origen\n");
         exit(1);
@@ -17,6 +17,10 @@ foreach (['condicionDeApagado', 'redesAlDia', 'catalogo', 'claseDeTabla', 'grupo
     $funciones .= $m[0] . "\n";
 }
 
+if (!preg_match('/^const CUBOS_MAX = [0-9]+;/m', $codigo, $m)) {
+    exit(1);
+}
+$funciones .= $m[0] . "\n";
 $funciones .= "function registro(string \$texto): void\n{\n}\n";
 $carpeta = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'cvd-vigilante-' . bin2hex(random_bytes(6));
 mkdir($carpeta, 0700);
@@ -164,7 +168,7 @@ $rafaga = [
     [1059.0, [], [], 'antes de la espera no sale nada'],
     [1060.0, [], ['datos', 'eco'], 'cumplida la espera sale lo pendiente sin cambios nuevos'],
     [1061.0, ['eco'], [], 'en ráfaga el eco ya no pasa solo'],
-    [1070.0, ['hora'], ['eco', 'hora'], 'un precio que empieza publica en el acto'],
+    [1070.0, ['hora'], ['eco', 'hora'], 'un precio que empieza se anuncia en el acto'],
     [1071.0, ['datos'], [], 'y reinicia la espera'],
     [1072.0, ['tablas'], ['datos', 'tablas'], 'un cambio de tablas se lleva lo pendiente'],
 ];
@@ -176,6 +180,146 @@ foreach ($rafaga as [$ahora, $motivo, $esperado, $nombre]) {
         ++$mal;
     }
 }
+// 12/12/2026: con un cambio cada 70 s y una espera de 60, el eco del anterior esperaba a que se cumpliera la espera y
+// reiniciaba el reloj: el tercer cambio salía 50 s tarde. Cada cambio tiene que salir en el instante en que llega.
+$estado = ['pendiente' => [], 'ultima' => 0.0, 'suelto' => false];
+$tarde = [];
+$ecos = [];
+for ($t = 1000.0; $t <= 1000.0 + 70.0 * 6; $t += 0.5) {
+    $motivo = [];
+    $llega = fmod($t - 1000.0, 70.0) === 0.0;
+    if ($llega) {
+        $motivo = ['datos'];
+    } elseif (fmod($t - 1000.0, 70.0) === 1.0) {
+        $motivo = ['eco'];
+    }
+    $sale = agrupar($motivo, $estado, $t, 60.0);
+    if ($llega && !in_array('datos', $sale, true)) {
+        $tarde[] = (int) ($t - 1000.0);
+    }
+    if (!$llega && in_array('datos', $sale, true)) {
+        $tarde[] = -(int) ($t - 1000.0);
+    }
+}
+if ($tarde !== []) {
+    echo 'agrupar, un cambio cada 70 s con espera de 60: no salen en el acto (o salen tarde) los de los segundos ' . json_encode($tarde) . "\n";
+    ++$mal;
+}
+// 12/12/2026, seguimiento: si la renovación de un grupo de stock caía justo cuando vencía la espera del eco (segundo 130),
+// el eco salía como una versión nueva y volvía a mover el reloj: la escritura del segundo 140 salía en el 190.
+foreach ([null, 129.5, 130.0, 130.5] as $conGrupos) {
+    $estado = ['pendiente' => [], 'ultima' => 0.0, 'suelto' => false];
+    $publicados = [];
+    for ($t = 0.0; $t <= 200.0; $t += 0.5) {
+        $motivo = in_array($t, [0.0, 70.0, 140.0], true) ? ['datos'] : (in_array($t, [1.0, 71.0, 141.0], true) ? ['eco'] : []);
+        if ($t === $conGrupos) {
+            $motivo[] = 'cubos';
+        }
+        $sale = agrupar($motivo, $estado, 1000.0 + $t, 60.0);
+        if (in_array('datos', $sale, true)) {
+            $publicados[] = $t;
+        }
+        if ($t === $conGrupos && !in_array('cubos', $sale, true)) {
+            echo "agrupar, los grupos de stock del segundo $t no salen en el acto\n";
+            ++$mal;
+        }
+    }
+    if ($publicados !== [0.0, 70.0, 140.0]) {
+        echo 'agrupar, con grupos de stock en el segundo ' . json_encode($conGrupos) . ' los datos salen en ' . json_encode($publicados) . "\n";
+        ++$mal;
+    }
+}
+// Un cambio justo antes de cumplirse la espera sale cuando se cumple, y el siguiente ya no espera más.
+$estado = ['pendiente' => [], 'ultima' => 0.0, 'suelto' => false];
+$salidas = [];
+foreach ([[2000.0, ['datos']], [2059.0, ['datos']], [2059.5, ['eco']], [2060.0, []], [2120.0, ['datos']]] as [$t, $m]) {
+    $salidas[(string) $t] = agrupar($m, $estado, $t, 60.0);
+}
+if (!in_array('datos', $salidas['2060'], true) || !in_array('datos', $salidas['2120'], true)) {
+    echo 'agrupar, un cambio cerca de cumplirse la espera: ' . json_encode($salidas) . "\n";
+    ++$mal;
+}
+// 12/12/2026: nginx() seguía las redirecciones y volvía a mandar la clave de la instancia a donde le dijeran. Solo vale
+// un 2xx directo, y la dirección a la que redirige no recibe nada.
+$sitio = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'cvd-control-' . bin2hex(random_bytes(6));
+mkdir($sitio, 0700);
+file_put_contents($sitio . '/router.php', '<?php
+$ruta = parse_url($_SERVER["REQUEST_URI"], PHP_URL_PATH);
+if ($ruta === "/ok") { http_response_code(204); return true; }
+if ($ruta === "/c") {
+    $lote = explode(",", $_GET["v"]);
+    file_put_contents(__DIR__ . "/lotes.txt", $_GET["v"] . "\n", FILE_APPEND);
+    http_response_code(count($lote) > 64 || in_array("72:fallo", $lote, true) ? 503 : 204);
+    return true;
+}
+if ($ruta === "/redirige") { header("Location: /destino"); http_response_code(302); return true; }
+file_put_contents(__DIR__ . "/visto.txt", ($_SERVER["HTTP_X_CVD_CLAVE"] ?? "sin clave") . "\n", FILE_APPEND);
+http_response_code(200); return true;');
+$libre = stream_socket_server('tcp://127.0.0.1:0');
+$puerto = (int) substr((string) stream_socket_get_name($libre, false), strrpos((string) stream_socket_get_name($libre, false), ':') + 1);
+fclose($libre);
+$tubos = [];
+$servidor = proc_open([PHP_BINARY, '-S', '127.0.0.1:' . $puerto, '-t', $sitio, $sitio . '/router.php'],
+    [0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'], 1 => ['file', $sitio . '/salida.txt', 'w'],
+     2 => ['file', $sitio . '/salida.txt', 'a']], $tubos);
+$listo = false;
+for ($i = 0; $i < 50 && !$listo; ++$i) {
+    $c = @fsockopen('127.0.0.1', $puerto, $e1, $e2, 0.2);
+    if ($c) {
+        fclose($c);
+        $listo = true;
+    } else {
+        usleep(100000);
+    }
+}
+if (!$listo) {
+    echo "nginx(): no arranca el servidor de pruebas\n";
+    ++$mal;
+} else {
+    putenv('CVD_SECRETO=clave-de-prueba');
+    $cfg = ['nginx' => 'http://127.0.0.1:' . $puerto];
+    foreach ([1, 64, 65, 128, 256, 257] as $total) {
+        $ids = range(0, $total - 1);
+        $fichero = $sitio . '/lotes.txt';
+        file_put_contents($fichero, '');
+        $ok = avisarCubos($cfg, $ids, 'marca');
+        $lotes = file($fichero, FILE_IGNORE_NEW_LINES);
+        $esperados = $total > 256 ? [] : array_map(static function ($id) {
+            return $id . ':marca';
+        }, $ids);
+        if ($ok !== ($total <= 256) || implode(',', $lotes) !== implode(',', $esperados)
+            || count($lotes) !== (int) ceil(count($esperados) / 64)) {
+            echo "Aviso incorrecto para $total grupos\n";
+            ++$mal;
+        }
+    }
+    file_put_contents($fichero, '');
+    if (avisarCubos($cfg, range(1, 200), 'fallo') || count(file($fichero)) !== 2) {
+        echo "Un error parcial debe interrumpir los lotes y forzar la renovación general\n";
+        ++$mal;
+    }
+    unlink($fichero);
+    if (nginx($cfg, '/ok') !== true) {
+        echo "nginx(): un 204 directo no cuenta como contestado\n";
+        ++$mal;
+    }
+    if (nginx($cfg, '/redirige') !== false) {
+        echo "nginx(): una redirección cuenta como contestada\n";
+        ++$mal;
+    }
+    if (is_file($sitio . '/visto.txt')) {
+        echo "nginx(): sigue la redirección y le manda la clave a otro sitio\n";
+        ++$mal;
+    }
+}
+if (is_resource($servidor)) {
+    proc_terminate($servidor);
+    proc_close($servidor);
+}
+@unlink($sitio . '/router.php');
+@unlink($sitio . '/salida.txt');
+@unlink($sitio . '/visto.txt');
+@rmdir($sitio);
 $estado = ['pendiente' => [], 'ultima' => 5.0, 'suelto' => false];
 if (agrupar(['datos'], $estado, 6.0, 0.0) !== ['datos']) {
     echo "agrupar apagado tiene que dejar pasar todo\n";
@@ -183,6 +327,45 @@ if (agrupar(['datos'], $estado, 6.0, 0.0) !== ['datos']) {
 }
 if (strpos($codigo, "\$motivo = agrupar(\$motivo, \$agrupado, \$ahora, (float) \$cfg['agrupar']);") === false) {
     echo "el bucle no llama a agrupar\n";
+    ++$mal;
+}
+
+// La firma antigua, la transición del instalador y el contador activo se prueban con la misma conexión.
+define('CENTINELA', 'prueba-cvd-centinela');
+$bd = new PDO('sqlite::memory:');
+$bd->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+$bd->exec('CREATE TABLE version (id INTEGER PRIMARY KEY, v INTEGER, cubos INTEGER)');
+$bd->exec('INSERT INTO version VALUES (0,0,0)');
+$ajustes = ['prestashop' => true, 'esquema' => 'main', 'cache' => $carpeta, 'cubos' => 1];
+foreach (['anterior', 'instalando', 'activo'] as $fase) {
+    if ($fase === 'instalando') {
+        $bd->exec('ALTER TABLE version ADD COLUMN precios INTEGER DEFAULT NULL');
+    } elseif ($fase === 'activo') {
+        $bd->exec('UPDATE version SET precios = 0');
+    }
+    $ajustes['contador_precios'] = contadorPrecios($bd, $ajustes);
+    $previo = null;
+    $ultima = -60.0;
+    $lecturas = 0;
+    for ($i = 0; $i < 600; ++$i) {
+        $bd->exec('UPDATE version SET v = v + 1');
+        $f = firma($bd, $ajustes, 'tablas', $contador);
+        if (revisarCalendario($contador, $previo, ['datos'], $i / 10 - $ultima)) {
+            ++$lecturas;
+            $ultima = $i / 10;
+            $previo = $contador;
+        }
+    }
+    if ($lecturas !== ($fase === 'activo' ? 2 : 600)) {
+        echo "Consultas de calendario en $fase: $lecturas\n";
+        ++$mal;
+    }
+}
+$bd->exec('UPDATE version SET precios = precios + 1, v = v + 1');
+$nueva = firma($bd, $ajustes, 'tablas', $contador);
+if (!revisarCalendario($contador, $previo, ['datos'], 0.05)
+    || array_keys(array_diff_assoc($nueva, $f)) !== ['datos']) {
+    echo "Una oferta debe actualizar el calendario y conservar el aviso general\n";
     ++$mal;
 }
 

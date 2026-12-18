@@ -91,6 +91,8 @@ cvd
   --plataforma=prestashop
   --raiz=DIR                   carpeta de la tienda
   --nombre=tienda              nombre de la instalación (minúsculas, cifras y _; hasta 16)
+  --reiniciar-nginx            con «quitar»: si Nginx conserva puertos de la instancia (ea-nginx), lo reinicia y comprueba
+                               que las demás direcciones siguen escuchando. Corta un momento todas las webs
   --origen=127.0.0.1:8092      dónde responde la tienda sin caché; si no responde nadie, se crea el servidor
   --fastcgi=unix:/run/...      PHP-FPM del origen que se crea (por defecto, el del pool)
   --admin=CARPETA              carpeta de administración de PrestaShop (se detecta sola)
@@ -171,7 +173,7 @@ for k in si ayuda forzar php php-confd php-pool php-servicio php-cli php-fpm-bin
     marca geo cubos excluir ignorar-columnas config-ignorar campanas pais-navegador sin-idioma \
     precarga calentador calentador-conexiones calentador-maximo \
     acepto-h3 h3-dominio h3-vhost h3-ventana \
-    instalar-paquetes; do
+    instalar-paquetes reiniciar-nginx; do
     CONOCIDAS[$k]=1
 done
 

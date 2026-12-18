@@ -13,7 +13,17 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 spec = importlib.util.spec_from_file_location(
     'optimizador', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'plantillas', 'optimizador.py'))
 o = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(o)
+original = os.environ.pop('CVD_OPT_CARGA', None)
+try:
+    estable = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(estable)
+    os.environ['CVD_OPT_CARGA'] = '1'
+    spec.loader.exec_module(o)
+finally:
+    if original is None:
+        os.environ.pop('CVD_OPT_CARGA', None)
+    else:
+        os.environ['CVD_OPT_CARGA'] = original
 
 HTML = '''<!DOCTYPE html><html lang="es"><head><title>x</title>
 <noscript><div class="sin-js"></div></noscript></head>
@@ -31,6 +41,32 @@ HTML = '''<!DOCTYPE html><html lang="es"><head><title>x</title>
 
 c = o.Criterio(HTML, o.palabras_en_linea(HTML))
 fallos = []
+
+# Debe conservar la última posición y no mezclar los contextos de dos reglas.
+ejemplo = '.a{color:red}.b{color:blue}.a{color:red}@media screen{.a{color:red}}'
+if o.critico(o.trocear(ejemplo), o.Criterio(HTML, set()), 'https://tienda.test/a.css', 'tienda.test') != ejemplo[13:]:
+    fallos.append('CSS repetido y orden de la cascada')
+anticipo = o.Pagina('tienda.test', None, 0)
+caso = ('<head><style data-cvd-critico>@font-face{font-family:fontello;src:url("/themes/panda/a.woff2")}'
+        '</style></head><body><img fetchpriority="high" src="/foto.jpg"></body>')
+if (estable.CARGA or not o.CARGA or estable.Pagina('tienda.test', None, 0).anticipar(caso) != caso
+        or estable.critico(estable.trocear(ejemplo), estable.Criterio(HTML, set()),
+                           'https://tienda.test/a.css', 'tienda.test') != ejemplo
+        or 'function vigila(){suelta();' not in estable.GUARDIA or 'if(!F)return;' not in o.GUARDIA):
+    fallos.append('Se han mezclado los modos de carga')
+primera = anticipo.anticipar(caso)
+if primera.count('data-cvd-anticipo') != 2 or anticipo.anticipar(primera) != primera:
+    fallos.append('anticipos duplicados o ausentes')
+for variante in ['srcset="/otra.jpg 2x"', 'loading="lazy"', 'crossorigin', 'referrerpolicy="no-referrer"']:
+    if 'as="image"' in anticipo.anticipar(caso.replace('<img ', '<img ' + variante + ' ')):
+        fallos.append('variante de imagen alterada ' + variante)
+for variante in ['//otra.test/foto.jpg', 'data:image/png;base64,AAAA', '/foto.jpg?x=3']:
+    if 'as="image"' in anticipo.anticipar(caso.replace('/foto.jpg', variante)):
+        fallos.append('ruta de imagen inadecuada')
+if 'as="image"' in anticipo.anticipar(caso.replace('<img', '<picture><source srcset="/a.webp"><img')):
+    fallos.append('la fuente de picture tiene prioridad')
+if anticipo.arreglar(caso, 'default-src self') != caso:
+    fallos.append('una página con CSP debe quedar intacta')
 
 
 def debe(selector, esperado):
@@ -149,6 +185,14 @@ def tras(html, tras_pintado=True):
     pagina = o.Pagina('tienda.test', traer, 0, tras_pintado)
     return pagina.arreglar(html), pagina.hechos
 
+
+muestra = (TRAS % (BOTTOM, '<script src="/js/despues.js"></script>')).replace(
+    '<body>', '<body id="category"><!-- kiwik.infinitescroll.VERSION -->')
+for motor, cuenta in ((estable, 4), (o, 3)):
+    salida = motor.Pagina('tienda.test', traer, 0, True).arreglar(muestra)
+    if (salida.count('as="script"') != cuenta or (motor.LISTADO in salida) != motor.CARGA
+            or salida.count('data-cvd-diferido="/js/despues.js"') != 2):
+        fallos.append('Precargas y listado según el modo de carga')
 
 nuevo, hechos = tras(TRAS % (BOTTOM, ''))
 for dentro in ('<script type="text/cvd-tras-pintado" data-cvd-diferido="/themes/t/assets/cache/bottom-abc123.js" '
@@ -448,6 +492,34 @@ if (MODO === 'imagen') {
 
     def cuerpo_de(guion):
         return re.sub(r'^<script[^>]*>|</script>$', '', guion)
+
+    entorno_lista = """
+var llamadas=[], k={VERSION:process.argv[2],CURRENT_PAGE:1,current_page_bottom:1,current_page_top:1,
+page_cache:{1:{loaded:true}},getProductsPage:function(a){llamadas.push(a.page)},
+prefetchMultipleProductPages:function(a){llamadas.push([a.page,a.number])}};
+var fondo=4000,d={querySelector:function(){return {getBoundingClientRect:function(){return {bottom:fondo}}}}},
+w={innerHeight:800,kiwik:{infinitescroll:k},jQuery:function(f){f()}};
+"""
+    casos_lista = """
+k.prefetchMultipleProductPages({page:1,number:3});
+k.getProductsPage({page:0});
+if(k.VERSION==="otra"){
+ if(k.cvdLista||JSON.stringify(llamadas)!=='[[1,3],0]')throw Error('versión desconocida');
+}else{
+ if(!k.cvdLista||llamadas.length)throw Error('peticiones sin desplazamiento');
+ fondo=900;k.prefetchMultipleProductPages({page:1,number:3});
+ k.page_cache[2]={loaded:false};
+ k.getProductsPage({page:2});
+ k.getProductsPage({page:2,callback:function(){}});
+ k.getProductsPage({page:1});
+ k.prefetchMultipleProductPages({page:2,number:-1});
+ if(JSON.stringify(llamadas)!=='[[2,1],2,1,[2,-1]]')throw Error(JSON.stringify(llamadas));
+}
+"""
+    for version in ('1.1.13', '2.1.4', 'otra'):
+        error = ejecuta(entorno_lista + o.LISTADO + casos_lista, version)
+        if error:
+            fallos.append('listado ' + version + ': ' + error)
 
     for modo in ('imagen', 'tope', 'sin', 'hecha', 'prerender'):
         error = ejecuta(ENTORNO + cuerpo_de(o.CARGADOR) + COMPROBAR, modo)
@@ -933,6 +1005,45 @@ recuerdo.guardado['x'], recuerdo.peso = 1, 3
 recuerdo.olvidar()
 if recuerdo.guardado or recuerdo.peso:
     fallos.append('sello: lo recordado de los ficheros no se olvida')
+
+# 18/12/2026: la copia guardada daba a todos el mismo event_id y session_id vacío.
+CACHEADA = ('<script src="/modules/datalayertagmanager/views/js/gtm_core.js"></script>'
+            '<script type="text/javascript">\n        var session_id = "";\n        var gtm_ecommerce_data = [{"ecommerce":null},{"event":"view_item",'
+            '"event_id":"ps_view_1797618287_95b71d0c","ecommerce":{"session_id":"","items":[]}}];\n'
+            '        var otra = {"event_id":"ps_view_1_00000000"};\n</script>')
+
+
+class SinPagina:
+    """Lo que necesita arreglar() del servidor, con todo lo demás fallando: la sustitución no depende de ello."""
+
+
+peticion = o.Optimizador.__new__(o.Optimizador)
+peticion.server, peticion.path, peticion.sello, peticion.hechos = SinPagina(), '/ficha.html', '', None
+errores, sys.stderr = sys.stderr, open(os.devnull, 'w')
+try:
+    servida = peticion.arreglar(CACHEADA.encode('utf-8'), '').decode('utf-8')
+finally:
+    sys.stderr.close()
+    sys.stderr = errores
+if 'ps_view_1797618287_95b71d0c' in servida or '"event_id":"ps_view_"+Date.now()+"_"+Math.random()' not in servida:
+    fallos.append('visitante: el event_id de la vista sigue siendo el de la copia')
+if '"session_id":""' in servida or 'document.cookie.match' not in servida:
+    fallos.append('visitante: el session_id vacío no se calcula en el navegador')
+if '"event_id":"ps_view_1_00000000"' not in servida:
+    fallos.append('visitante: se ha tocado algo fuera de la variable del módulo')
+if '"session_id":""' in servida or 'var session_id = "";' in servida:
+    fallos.append('visitante: queda un session_id vacío fijo')
+ajena = CACHEADA.replace('/modules/datalayertagmanager/', '/modules/otro/')
+if o.por_visitante(ajena) != ajena:
+    fallos.append('visitante: se ha tocado una página sin el módulo')
+node = shutil.which('node')
+if node:
+    guion = servida.rsplit('<script type="text/javascript">', 1)[1].rsplit('<', 1)[0]
+    guion = ('var document={cookie:"a=1; _ga_ABC123=GS2.1.s1797000000$o1"};\n' + guion +
+             '\nvar a=gtm_ecommerce_data[1];process.stdout.write(a.event_id+" "+a.ecommerce.session_id+" "+session_id);')
+    r = subprocess.run([node, '-e', guion], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    if not re.fullmatch(r'ps_view_[0-9]+_[0-9a-z]{1,8} 1797000000 1797000000', r.stdout):
+        fallos.append('visitante: el navegador no obtiene un id propio y su sesión (%r %r)' % (r.stdout, r.stderr[:200]))
 
 print('\n'.join(fallos) or 'optimizador: todas las pruebas bien')
 sys.exit(1 if fallos else 0)

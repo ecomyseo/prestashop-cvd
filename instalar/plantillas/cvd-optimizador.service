@@ -14,6 +14,8 @@ Environment=CVD_ESCUCHA=@OPTIMIZADOR@
 Environment=CVD_OPT_IMAGEN=@OPT_IMAGEN@
 Environment=CVD_OPT_TRAS_PINTADO=@OPT_TRAS@
 Environment=CVD_OPT_PRERENDER=@OPT_PRERENDER@
+# Mejoras de carga del 12/12: 1 solo tras validarlas en la tienda (se cambia con un «drop-in» de systemd).
+Environment=CVD_OPT_CARGA=0
 Environment=CVD_OPT_PROCESOS=@OPT_PROCESOS@
 ExecStart=@PYTHON@ -I @PROGRAMA@
 Restart=always

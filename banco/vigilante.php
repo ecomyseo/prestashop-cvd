@@ -41,7 +41,7 @@
  * PrestaShop (CVD_PRESTASHOP=1):
  *   - grupos de productos (CVD_CUBOS): una venta que solo cambia unidades sube el contador de su grupo (id_product %
  *     CVD_CUBOS) en vez del general. Se le da a Nginx una versión nueva solo para esos grupos (/c), y medio segundo
- *     después otra (eco). Con más de 64 grupos a la vez, o si Nginx no contesta, se renueva la versión general;
+ *     después otra (eco). Con más de 256 grupos a la vez, o si Nginx no contesta, se renueva la versión general;
  *   - cambios de hora: los precios especiales empiezan y acaban a una hora sin escribir nada; en ese momento (y un
  *     minuto después, porque PrestaShop redondea la hora al minuto) y a medianoche de la tienda, versión nueva;
  *   - la autocomprobación mira además que las columnas de cada tabla sean las que había al instalar.
@@ -83,8 +83,27 @@ if (!preg_match('/^[A-Za-z0-9_]{1,64}$/', $cfg['esquema']) || !preg_match('/^[A-
     exit(2);
 }
 const CENTINELA = '.cvd-centinela';
-// Más grupos cambiados a la vez que esto: sale más a cuenta renovar la versión general.
+// Límite por petición al control. Los avisos de más de cuatro lotes siguen siendo generales.
 const CUBOS_MAX = 64;
+
+// Mantener el límite de cada petición y acotar el trabajo por vuelta. Si falla una sola
+// confirmación, el llamante publica una versión general, incluso tras un éxito parcial.
+function avisarCubos(array $cfg, array $ids, string $marca): bool
+{
+    if ($ids === [] || count($ids) > 4 * CUBOS_MAX) {
+        return false;
+    }
+    foreach (array_chunk($ids, CUBOS_MAX) as $lote) {
+        $lista = array_map(static function ($id) use ($marca) {
+            return $id . ':' . $marca;
+        }, $lote);
+        if (!nginx($cfg, '/c?v=' . implode(',', $lista))) {
+            return false;
+        }
+    }
+
+    return true;
+}
 
 function registro(string $mensaje): void
 {
@@ -117,8 +136,10 @@ function conectar(array $cfg): PDO
 function nginx(array $cfg, string $ruta): bool
 {
     // La clave de la instancia: sin ella el control contesta 403.
-    $contexto = stream_context_create(['http' => ['timeout' => 0.5, 'ignore_errors' => true,
-        'header' => 'X-Cvd-Clave: ' . getenv('CVD_SECRETO')]]);
+    // 12/12/2026: sin follow_location, una redirección del control no se sigue y no se le reenvía la clave a otro destino;
+    // lo que no es un 2xx directo es un fallo.
+    $contexto = stream_context_create(['http' => ['timeout' => 0.5, 'ignore_errors' => true, 'follow_location' => 0,
+        'max_redirects' => 0, 'header' => 'X-Cvd-Clave: ' . getenv('CVD_SECRETO')]]);
     $respuesta = @file_get_contents($cfg['nginx'] . $ruta, false, $contexto);
     if ($respuesta === false || !isset($http_response_header[0])) {
         return false;
@@ -342,16 +363,33 @@ function pedirReparacion(array $cfg, array $faltan): bool
     return @file_put_contents($cfg['reparar'], $texto) === strlen($texto);
 }
 
+/** Una instalación anterior o una reparación a medias conserva la consulta por cada cambio general. */
+function contadorPrecios(PDO $pdo, array $cfg): bool
+{
+    if (!$cfg['prestashop']) {
+        return false;
+    }
+    $fila = $pdo->query('SELECT * FROM `' . $cfg['esquema'] . '`.version WHERE id = 0')->fetch(PDO::FETCH_ASSOC);
+
+    return is_array($fila) && array_key_exists('precios', $fila);
+}
+
+function revisarCalendario(?string $actual, ?string $previo, array $motivo, float $transcurrido): bool
+{
+    return $transcurrido >= 30.0 || $actual !== $previo
+        || ($actual === null && in_array('datos', $motivo, true))
+        || in_array('inicio', $motivo, true) || in_array('tablas', $motivo, true);
+}
+
 /** Partes de la firma: datos confirmados, etiquetas y vaciados de la caché de AIFEC, y tablas de la tienda. */
-function firma(PDO $pdo, array $cfg, string $tablas): array
+function firma(PDO $pdo, array $cfg, string $tablas, ?string &$precios = null): array
 {
     $etiquetas = @md5_file($cfg['cache'] . '/tags.php');
-    if ($cfg['cubos'] > 0) {
-        [$datos, $cubos] = $pdo->query('SELECT SUM(v), SUM(cubos) FROM `' . $cfg['esquema'] . '`.version')->fetch(PDO::FETCH_NUM);
-    } else {
-        $datos = $pdo->query('SELECT SUM(v) FROM `' . $cfg['esquema'] . '`.version')->fetchColumn();
-        $cubos = '0';
-    }
+    $grupos = $cfg['cubos'] > 0 ? 'SUM(cubos)' : '0';
+    $contador = !empty($cfg['contador_precios']) ? 'SUM(precios)' : 'NULL';
+    [$datos, $cubos, $precios] = $pdo->query('SELECT SUM(v), ' . $grupos . ', ' . $contador
+        . ' FROM `' . $cfg['esquema'] . '`.version')->fetch(PDO::FETCH_NUM);
+    $precios = $precios === null ? null : (string) $precios;
 
     return [
         'datos' => (string) $datos,
@@ -558,6 +596,14 @@ function agrupar(array $motivo, array &$estado, float $ahora, float $espera): ar
         return $grupos;
     }
     $todo = array_merge($estado['pendiente'], $grupos);
+    if (array_diff($estado['pendiente'], ['eco']) === []) {
+        // 12/12/2026: un eco que esperaba la espera reiniciaba el reloj y el cambio siguiente, 70 s después del anterior con
+        // una espera de 60, salía 50 s tarde. El reloj es el de los cambios de datos: ni el eco ni los grupos de stock que
+        // coincidan con él cuentan como una versión nueva, y la espera sigue desde la última.
+        $estado['pendiente'] = [];
+
+        return $todo;
+    }
     $estado = ['pendiente' => [], 'ultima' => $ahora, 'suelto' => $ahora - $estado['ultima'] >= 2 * $espera];
 
     return $todo;
@@ -643,6 +689,9 @@ while (true) {
     try {
         if ($pdo === null) {
             $pdo = conectar($cfg);
+            $cfg['contador_precios'] = contadorPrecios($pdo, $cfg);
+            $precioPrevio = null;
+            $ultimoLimite = 0.0;
             $ultimaRevision = 0.0;
             $ultimoDiccionario = 0.0;
         }
@@ -725,7 +774,7 @@ while (true) {
             $cfg['huella_ficheros'] = rastrear($rastro, dirname($cfg['cache'], 3), $ahora, 0.02, $limpieza);
         }
         if ($sano && !$pausa) {
-            $actual = firma($pdo, $cfg, $tablas);
+            $actual = firma($pdo, $cfg, $tablas, $precioActual);
             $motivo = [];
             if ($actual !== $anterior) {
                 $motivo = $anterior === null ? ['inicio'] : array_keys(array_diff_assoc($actual, $anterior));
@@ -733,8 +782,6 @@ while (true) {
                     if ($cfg['eco_ms'] > 0) {
                         $eco = $ahora + $cfg['eco_ms'] / 1000;
                     }
-                    // Un precio especial nuevo o cambiado puede traer un límite de hora más cercano.
-                    $ultimoLimite = 0.0;
                 }
                 $anterior = $actual;
             } elseif ($eco !== null && $ahora >= $eco) {
@@ -742,8 +789,9 @@ while (true) {
                 $eco = null;
             }
             if ($cfg['prestashop']) {
-                if ($ahora - $ultimoLimite >= 30.0) {
+                if (revisarCalendario($precioActual, $precioPrevio, $motivo, $ahora - $ultimoLimite)) {
                     $limite = proximoLimite($pdo, $cfg);
+                    $precioPrevio = $precioActual;
                     $saltos[$limite + 1] = true;
                     $saltos[$limite + 61] = true;
                     $ultimoLimite = $ahora;
@@ -771,11 +819,9 @@ while (true) {
                 if ($cambiados === []) {
                     // Ya se dieron en la vuelta anterior (la escritura llegó entre las dos lecturas).
                     $motivo = [];
-                } elseif (count($cambiados) <= CUBOS_MAX) {
+                } else {
                     $marca = $arranque . '.' . base_convert((string) ++$cn, 10, 36);
-                    if (nginx($cfg, '/c?v=' . implode(',', array_map(function ($id) use ($marca) {
-                        return $id . ':' . $marca;
-                    }, $cambiados)))) {
+                    if (avisarCubos($cfg, $cambiados, $marca)) {
                         $visto = $nuevos;
                         $motivo = [];
                         if ($cfg['eco_ms'] > 0) {
@@ -787,10 +833,7 @@ while (true) {
             }
             if ($ecoCubosCuando !== null && $ahora >= $ecoCubosCuando) {
                 $marca = $arranque . '.' . base_convert((string) ++$cn, 10, 36);
-                $lista = array_map(function ($id) use ($marca) {
-                    return $id . ':' . $marca;
-                }, array_slice($ecoCubos, 0, CUBOS_MAX));
-                if (count($ecoCubos) > CUBOS_MAX || !nginx($cfg, '/c?v=' . implode(',', $lista))) {
+                if (!avisarCubos($cfg, $ecoCubos, $marca)) {
                     $motivo[] = 'eco';
                 }
                 $ecoCubos = [];

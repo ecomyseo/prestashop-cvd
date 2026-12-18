@@ -813,7 +813,7 @@ cvd_basedir_deja() {
 # dirección, «/100-pipas.html» no es el producto 100.
 cvd_fichas_con_id() {   # DIRECCIÓN DEL ORIGEN
     local pagina h ruta ids='' i resto corto id nombre vale filas
-    local -a numeros=() restos=()
+    local -a numeros=() restos=() sueltos=()
     pagina=$(cvd_curl_origen -s --compressed --max-time 60 -H "Host: $CVD_HOST" -H "X-Forwarded-Proto: $CVD_PROTO" \
         -A 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36' \
         "$1${CVD_PORTADA:-/}" 2>/dev/null) || return 1
@@ -832,13 +832,26 @@ cvd_fichas_con_id() {   # DIRECCIÓN DEL ORIGEN
         esac
         printf -v ruta '%b' "${h//%/\\x}"
         if [[ ! "$ruta" =~ /([0-9]{1,9})-([^/]*)\.html$ ]]; then
-            return 1
+            # Sin número puede no ser una ficha (la categoría de ejemplo de un blog, 18/12/2026): se mira abajo en la
+            # base si algún producto se llama así. Un nombre que no se pueda entrecomillar sin riesgo, no se da por bueno.
+            [[ "$ruta" =~ /([A-Za-z0-9_-]{1,128})\.html$ ]] || return 1
+            sueltos+=("${BASH_REMATCH[1]}")
+            continue
         fi
         numeros+=("$((10#${BASH_REMATCH[1]}))")
         restos+=("${BASH_REMATCH[2]}")
         ids+=${ids:+,}$((10#${BASH_REMATCH[1]}))
     done < <(printf '%s' "$pagina" | grep -oE 'href="[^"]*\.html([?#][^"]*)?"' | sort -u | head -n 60)
     [ -n "$ids" ] || return 1
+    if [ "${#sueltos[@]}" -gt 0 ]; then
+        local s lista=''
+        for s in "${sueltos[@]}"; do
+            lista+=${lista:+,}\'$s\'
+            if [[ "$s" =~ ^(.+)-[0-9]+$ ]]; then lista+=,\'${BASH_REMATCH[1]}\'; fi
+        done
+        filas=$(cvd_leer_tienda "SELECT COUNT(*) FROM $(cvd_t product_lang) WHERE link_rewrite IN ($lista)") || return 1
+        [ "$filas" = 0 ] || return 1
+    fi
     filas=$(cvd_leer_tienda "SELECT id_product, link_rewrite FROM $(cvd_t product_lang)
             WHERE id_product IN ($ids)" 2>/dev/null) || return 1
     for i in "${!numeros[@]}"; do
@@ -1984,7 +1997,8 @@ cvd_comprobar() {
     CVD_SIN_USO=$(op sin-uso 1d)
     # Segundos mínimos entre versiones por cambios de datos, para tiendas con sincronizaciones continuas.
     CVD_AGRUPAR=$(op agrupar 0)
-    [[ "$CVD_SIN_USO" =~ ^[0-9]+[smhd]?$ ]] || falta "--sin-uso=$CVD_SIN_USO: un tiempo como 1h, 1d o 30d"
+    # 12/12/2026: sin tope, Nginx rechazaba «999999999999999999999d» al cargar la configuración, con la instalación ya a medias.
+    cvd_tiempo_valido "$CVD_SIN_USO" || falta "--sin-uso=$CVD_SIN_USO: un tiempo como 1h, 1d o 30d, de 10 años como mucho"
     [[ "$CVD_AGRUPAR" =~ ^[0-9]{1,3}$ ]] || falta "--agrupar=$CVD_AGRUPAR: segundos, de 0 a 999"
     [[ "$CVD_TAMANO" =~ ^[0-9]+[kmgKMG]?$ ]] || falta "--cache-tamano=$CVD_TAMANO: un número con k, m o g"
     [[ "$CVD_CUERPO" =~ ^[0-9]+[kmgKMG]?$ ]] || falta "--cuerpo=$CVD_CUERPO: un número con k, m o g"
@@ -2313,13 +2327,16 @@ cvd_definidor() {
 # Contador, grupos de productos, huella de columnas, lista de excluidas y disparadores. CREATE OR REPLACE: con la tienda
 # en marcha no hay ni un instante en que una tabla se quede sin disparador.
 cvd_bd() {
-    local tmp t ev e nombre q tablas disp mal excl raros cols igual otras cuerpo par listos=0 guarda
+    local tmp t ev e nombre q tablas disp mal excl raros cols igual otras cuerpo par listos=0 guarda calendario=0
     local -a pares extra=()
     tmp=$(mktemp)
     {
         printf 'CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4;\n' "$CVD_C"
         printf 'CREATE TABLE IF NOT EXISTS `%s`.version (id TINYINT UNSIGNED NOT NULL PRIMARY KEY, v BIGINT UNSIGNED NOT NULL DEFAULT 0) ENGINE=InnoDB;\n' "$CVD_C"
         printf 'ALTER TABLE `%s`.version ADD COLUMN IF NOT EXISTS cubos BIGINT UNSIGNED NOT NULL DEFAULT 0;\n' "$CVD_C"
+        # NULL mantiene el modo compatible hasta completar los tres disparadores de precios.
+        printf 'ALTER TABLE `%s`.version ADD COLUMN IF NOT EXISTS precios BIGINT UNSIGNED DEFAULT NULL;\n' "$CVD_C"
+        printf 'UPDATE `%s`.version SET precios = NULL;\n' "$CVD_C"
         printf 'INSERT IGNORE INTO `%s`.version (id, v) VALUES %s;\n' "$CVD_C" "$(seq -s, -f '(%g,0)' 0 15)"
         if [ "$CVD_NCUBOS" != 0 ]; then
             printf 'CREATE TABLE IF NOT EXISTS `%s`.cubo (id SMALLINT UNSIGNED NOT NULL PRIMARY KEY, v BIGINT UNSIGNED NOT NULL DEFAULT 0) ENGINE=InnoDB;\n' "$CVD_C"
@@ -2415,6 +2432,13 @@ HAVING tabla IN (SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SC
                 else
                     cuerpo=$(cvd_cuerpo_siempre "$guarda")
                 fi
+                if [ "$t" = "${CVD_P}specific_price" ]; then
+                    # La misma escritura bloquea una sola fila y conserva el aviso general de siempre.
+                    if [[ "$cuerpo" == *'SET v = v + 1 WHERE'* ]]; then
+                        cuerpo=${cuerpo/SET v = v + 1 WHERE/SET v = v + 1, precios = precios + 1 WHERE}
+                        calendario=$((calendario + 1))
+                    fi
+                fi
                 printf 'CREATE OR REPLACE DEFINER=`%s.def`@`localhost` TRIGGER `%s`.`%s` AFTER %s ON `%s`.`%s` FOR EACH ROW %s;;\n' \
                     "$CVD_C" "$CVD_BD" "$nombre" "$ev" "$CVD_BD" "$q" "$cuerpo"
             done
@@ -2429,7 +2453,11 @@ HAVING tabla IN (SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SC
                           WHERE c.TABLE_SCHEMA = '$CVD_BD' AND t.TABLE_TYPE = 'BASE TABLE'
                             AND c.TABLE_NAME NOT IN (SELECT tabla FROM \`$CVD_C\`.excluidas)
                           GROUP BY c.TABLE_NAME ORDER BY c.TABLE_NAME")
-        printf 'DELIMITER ;\nUPDATE `%s`.version SET v = v + 1 WHERE id = 0;\n' "$CVD_C"
+        printf 'DELIMITER ;\n'
+        if [ "$calendario" = 3 ]; then
+            printf 'UPDATE `%s`.version SET precios = 0;\n' "$CVD_C"
+        fi
+        printf 'UPDATE `%s`.version SET v = v + 1 WHERE id = 0;\n' "$CVD_C"
     } > "$tmp"
     if ! sql < "$tmp"; then
         rm -f "$tmp"
@@ -3590,6 +3618,22 @@ cvd_instalar() {
     decir "  Para volver atrás: deshaz ese cambio y después «optimizar.sh quitar cvd --nombre=$n»."
 }
 
+# Un tiempo de Nginx (60s, 5m, 1h, 30d; sin unidad son segundos) que Nginx acepta: hasta 10 años. 12/12/2026: sin tope,
+# «999999999999999999999d» pasaba la validación y Nginx rechazaba la configuración con la instalación ya a medias.
+cvd_tiempo_valido() {
+    local n u s
+    [[ "$1" =~ ^([0-9]{1,9})([smhd]?)$ ]] || return 1
+    n=$((10#${BASH_REMATCH[1]}))
+    u=${BASH_REMATCH[2]}
+    case "$u" in
+        m) s=$((n * 60)) ;;
+        h) s=$((n * 3600)) ;;
+        d) s=$((n * 86400)) ;;
+        *) s=$n ;;
+    esac
+    [ "$s" -le 315360000 ]
+}
+
 # Algo ha fallado instalando: si la instancia es nueva, se quita todo lo que se haya llegado a poner.
 cvd_deshacer() {
     if [ "$CVD_PREVIO" = 0 ]; then
@@ -3604,23 +3648,111 @@ cvd_deshacer() {
 
 # Quita una instancia. Primero el vigilante y Nginx (la tienda vuelve a ir sin caché), después los disparadores y solo
 # entonces la base de datos y el usuario: si los disparadores no se pueden quitar, se para ahí y la tienda sigue bien.
-# Puertos de 127.0.0.1 que Nginx sigue teniendo abiertos aunque ya no estén en su configuración (el proceso «logger» de
-# ea-nginx los hereda): hace falta reiniciarlo para soltarlos. Solo si de verdad siguen abiertos.
+# El proceso es del servicio nginx de este sistema (no de otro Nginx de la máquina).
+cvd_pid_del_nginx() { grep -qE '/nginx\.service$' "/proc/$1/cgroup" 2>/dev/null; }
+
+# De quién es 127.0.0.1:$1: libre, nuestro (lo conserva el Nginx del sistema sin tenerlo ya en su configuración), ajeno
+# (otro programa, otra configuración u otro Nginx) o duda (no se puede saber).
+# El resultado y la configuración de esta ronda son locales de cvd_soltar_puertos.
+cvd_puerto_de_quien() {
+    local salida pid pids
+    titular=duda
+    salida=$(ss -ltnpH "sport = :$1" 2>/dev/null) || return 0
+    salida=$(awk -v d="127.0.0.1:$1" '$4 == d' <<<"$salida") || return 0
+    if [ -z "$salida" ]; then titular=libre; return 0; fi
+    [[ "$salida" == *'users:'* && "$salida" != *$'\n'* ]] || return 0
+    if [[ "$salida" != *'"nginx"'* ]]; then titular=ajeno; return 0; fi
+    pids=$(grep -oE 'pid=[0-9]+' <<<"$salida" | cut -d= -f2)
+    [ -n "$pids" ] || return 0
+    for pid in $pids; do
+        if ! cvd_pid_del_nginx "$pid"; then titular=ajeno; return 0; fi
+    done
+    # Una sola lectura por ronda, incluso cuando falla. Al empezar otra se descarta.
+    if [ "$leida" = 0 ]; then
+        leida=1
+        config_ronda=$(nginx -T 2>/dev/null) || config_ronda=''
+    fi
+    [ -n "$config_ronda" ] || return 0
+    # Una directiva puede ir tras una llave, en otra línea o entre comillas.
+    # Ante una posible escucha del mismo puerto se conserva el servicio.
+    if tr '\n' ' ' <<<"$config_ronda" | grep -E "(^|[[:space:];{}])listen[[:space:]]+[\"']?([^[:space:];]*:)?$1([^0-9]|$)" >/dev/null; then
+        titular=ajeno
+    elif [ "${PIPESTATUS[*]}" = '0 1' ]; then
+        titular=nuestro
+    fi
+}
+
+cvd_escuchas() {
+    local listado
+    listado=$(ss -ltnH 2>/dev/null) || return 1
+    [ -n "$listado" ] || return 1
+    ( set -o pipefail; awk 'NF < 4 || $1 != "LISTEN" { exit 1 } { print $4 }' <<<"$listado" | sort -u )
+}
+
+# Puertos de 127.0.0.1 que siguen abiertos después de quitar el borde (el proceso «logger» de ea-nginx hereda los sockets
+# y los conserva tras recargar). Reiniciar Nginx corta todas las webs de la máquina (12/12/2026): solo se hace con
+# --reiniciar-nginx y por un puerto que se sabe que es de esta instancia; si no, se avisa.
 cvd_soltar_puertos() {
-    local p sigue=0
+    local p i d nuestros ajenos dudas antes ahora faltan titular leida config_ronda
     [ $# -gt 0 ] || return 0
-    sleep 1
-    for p in "$@"; do
-        if escuchando "127.0.0.1:$p"; then
-            sigue=1
+    # Se espera hasta 3 s a que el recargado los suelte.
+    for i in 1 2 3; do
+        sleep 1
+        nuestros='' ajenos='' dudas='' leida=0 config_ronda=''
+        for p in "$@"; do
+            cvd_puerto_de_quien "$p"
+            case $titular in
+            nuestro) nuestros="$nuestros $p" ;;
+            ajeno) ajenos="$ajenos $p" ;;
+            duda) dudas="$dudas $p" ;;
+            esac
+        done
+        [ -n "$nuestros$dudas" ] || break
+    done
+    [ -z "$ajenos" ] || aviso "Puertos abiertos por otro programa u otra configuración (no se reinicia Nginx por ellos):$ajenos"
+    [ -z "$dudas" ] || aviso "No se puede saber quién tiene estos puertos, no se reinicia Nginx por ellos (míralo con «ss -ltnp»):$dudas"
+    [ -n "$nuestros" ] || return 0
+    if ! tiene reiniciar-nginx; then
+        aviso "Nginx conserva abiertos puertos de la instancia quitada:$nuestros. No se reinicia solo porque corta un momento todas las webs; cuando se pueda: systemctl restart nginx (hasta entonces esos puertos no se pueden volver a usar)"
+        return 0
+    fi
+    if ! antes=$(cvd_escuchas); then
+        aviso "No se pudieron comprobar las escuchas previas. Se cancela el reinicio de Nginx"
+        return 0
+    fi
+    leida=0
+    for p in $nuestros; do
+        cvd_puerto_de_quien "$p"
+        if [ "$titular" != nuestro ]; then
+            aviso "Ha cambiado la titularidad del puerto $p o no se puede comprobar. Se cancela el reinicio"
+            return 0
         fi
     done
-    [ "$sigue" = 1 ] || return 0
-    if nginx -t -q 2>/dev/null && systemctl restart nginx; then
-        bien "Nginx reiniciado para soltar los puertos de la instancia (el proceso «logger» de ea-nginx los conservaba)"
-    else
-        aviso "Nginx sigue con puertos de la instancia abiertos y no se ha podido reiniciar: reinícialo antes de volver a instalar"
+    if ! { nginx -t -q 2>/dev/null && systemctl restart nginx && systemctl is-active --quiet nginx; }; then
+        aviso "No se ha podido reiniciar Nginx: compruébalo ya con «systemctl status nginx»"
+        return 0
     fi
+    sleep 1
+    if ! ahora=$(cvd_escuchas); then
+        aviso "Nginx se ha reiniciado, pero no se pudo comprobar la recuperación de las escuchas"
+        return 0
+    fi
+    leida=0
+    # Las demás webs: cada dirección en la que se escuchaba antes (menos las de la instancia) tiene que seguir.
+    faltan=''
+    while IFS= read -r d; do
+        [ -n "$d" ] || continue
+        [[ " $nuestros " == *" ${d##*:} "* && ${d%:*} == 127.0.0.1 ]] && continue
+        grep -qxF -- "$d" <<<"$ahora" || faltan="$faltan $d"
+    done <<<"$antes"
+    ajenos=''
+    for p in $nuestros; do
+        cvd_puerto_de_quien "$p"
+        [ "$titular" = libre ] || ajenos="$ajenos $p"
+    done
+    [ -z "$faltan" ] || aviso "Tras reiniciar Nginx ya no se escucha en:$faltan. Revisa esas webs ahora"
+    [ -z "$ajenos" ] || aviso "Nginx reiniciado, pero siguen abiertos:$ajenos"
+    [ -n "$faltan$ajenos" ] || bien "Nginx reiniciado: puertos soltados y se sigue escuchando en las mismas direcciones"
 }
 
 cvd_quitar_instancia() {

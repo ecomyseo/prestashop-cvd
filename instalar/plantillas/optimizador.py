@@ -32,6 +32,7 @@ Entorno: CVD_ORIGEN=host:puerto  CVD_HOST=dominio  CVD_ESCUCHA=127.0.0.1:8098
          CVD_OPT_PROCESOS=auto  (procesos que arreglan páginas: auto = la mitad de los núcleos, hasta 8 y lo que cabe
                                  en la memoria libre; un número; 1 = un solo proceso como antes)
          CVD_OPT_TRAS_PINTADO=1 (0 = el JavaScript y la hoja completa, como antes del punto 5)
+         CVD_OPT_CARGA=0        (1 = activar las mejoras de carga solo tras validarlas en esta tienda)
          CVD_OPT_PRERENDER=0    (1 = con --precarga=prerender: la GUARDIA no deja cargar los guiones de otros sitios,
                                  la analítica y los píxeles, ni mandar balizas hasta que el visitante entra en la página)
 Prueba sin servidor: optimizador.py probar entrada.html salida.html
@@ -63,6 +64,25 @@ CSP_EN_PAGINA = re.compile(r'''<meta\b[^>]*http-equiv\s*=\s*["']?\s*content-secu
 SALTOS = {'connection', 'keep-alive', 'transfer-encoding', 'content-length', 'proxy-connection', 'te', 'trailer',
           'upgrade', 'proxy-authenticate', 'proxy-authorization'}
 TURNO = threading.Semaphore(max(1, (os.cpu_count() or 2) - 1))
+
+# Lo que un módulo calcula en PHP para cada visitante sale igual para todos en una página guardada (18/12/2026: el
+# event_id de view_item y el session_id de DataLayer Tag Manager). Aquí se deja que lo calcule cada navegador. Solo en
+# la línea de esa variable, que Media::addJsDef pinta como JavaScript; las visitas directas no pasan por aquí.
+DATOS_GTM = re.compile(r'^[ \t]*var gtm_ecommerce_data = .*$', re.M)
+ID_DE_VISTA = re.compile(r'"event_id":"ps_view_[0-9]+_[0-9a-f]{8}"')
+ID_DE_VISTA_JS = '"event_id":"ps_view_"+Date.now()+"_"+Math.random().toString(36).slice(2,10)'
+# Lo mismo que hace el módulo en PHP (readsession) con la cookie _ga_ de GA4.
+SESION_JS = r'((document.cookie.match(/(?:^|; )_ga_[^=]*=GS\d+\.\d+\.s?(\d+)/)||[])[1]||"")'
+VAR_SESION = re.compile(r'^([ \t]*var session_id = )""(?=;)', re.M)
+
+
+def por_visitante(html):
+    if '/modules/datalayertagmanager/' not in html:
+        return html
+
+    def linea(m):
+        return ID_DE_VISTA.sub(lambda _: ID_DE_VISTA_JS, m.group(0)).replace('"session_id":""', '"session_id":' + SESION_JS)
+    return VAR_SESION.sub(lambda m: m.group(1) + SESION_JS, DATOS_GTM.sub(linea, html))
 
 
 class Saltar(Exception):
@@ -199,7 +219,7 @@ def _ident(s, i):
             m = re.match(r'[0-9a-fA-F]{1,6}[ \t\r\n\f]?', s[i + 1:i + 8])
             if m:
                 codigo = int(m.group(0).strip(), 16)
-                salida.append(chr(codigo) if 0 < codigo <= 0x10FFFF and not 0xD800 <= codigo <= 0xDFFF else '�')
+                salida.append(chr(codigo) if 0 < codigo <= 0x10FFFF and not 0xD800 <= codigo <= 0xDFFF else '\ufffd')
                 i += 1 + len(m.group(0))
             else:
                 salida.append(s[i + 1])
@@ -550,12 +570,21 @@ def _absolutas(css, base, maquina):
     return URL.sub(cambiar, css)
 
 
+CARGA = os.environ.get('CVD_OPT_CARGA', '0').strip() == '1'
+
+
 def _critico(piezas, criterio, animaciones, nivel):
-    salida = []
+    salida, ultima = [], {}
     for preludio, cuerpo in piezas:
         if not preludio.startswith('@'):
             if cuerpo is not None and any(criterio.casa(s) for s in _selectores(preludio)):
-                salida.append(preludio + '{' + cuerpo + '}')
+                regla = preludio + '{' + cuerpo + '}'
+                # Solo reglas idénticas del mismo bloque. Prevalece la última posición en la cascada.
+                if CARGA and '{' not in cuerpo and '}' not in cuerpo:
+                    if regla in ultima:
+                        salida[ultima[regla]] = ''
+                    ultima[regla] = len(salida)
+                salida.append(regla)
             continue
         m = re.match(r'@([\w-]+)', preludio)
         nombre = m.group(1).lower() if m else ''
@@ -948,6 +977,9 @@ RUEDA_SWIPER = re.compile(r'''<(div|span)\b(?:[^>"']|"[^"]*"|'[^']*')*?\bclass\s
 # pintado un fotograma, los suelta. Los <script async> de otro sitio que trae la página escritos tal cual los convierte el
 # optimizador en text/cvd-fuera (Pagina.fuera): la GUARDIA los vuelve a poner al entrar, o al leerlos si la página no se
 # pintó por adelantado. El JavaScript de la propia tienda que va tras el pintado ya espera en el CARGADOR.
+INICIO_VIGILA = 'if(!F)return;' if CARGA else ''
+AL_LEER = ('if(F)A.call(d,"DOMContentLoaded",function(){L=1;if(m)m.disconnect();if(!e&&h<F)suelta()});'
+           if CARGA else 'A.call(d,"DOMContentLoaded",function(){L=1;if(m)m.disconnect();if(!e)suelta()});')
 GUARDIA = ('<script data-cvd-guardia>(function(d,w){var F=@F@,h=0,q=[],e=0,L=0,m,o=w.location.origin,n=w.navigator,'
            'B=n.sendBeacon,A=w.EventTarget.prototype.addEventListener;'
            'function fuera(x){var s;if(!x||x.nodeType!==1||String(x.tagName).toUpperCase()!=="SCRIPT"'
@@ -959,9 +991,9 @@ GUARDIA = ('<script data-cvd-guardia>(function(d,w){var F=@F@,h=0,q=[],e=0,L=0,m
            'var x=d.createElement("script"),k,a;for(k=0;k<v.attributes.length;k++){a=v.attributes[k];'
            'if(a.name!=="type")x.setAttribute(a.name==="data-cvd-fuera"?"src":a.name,a.value)}'
            'x.async=true;v.parentNode.replaceChild(x,v);h++})}'
-           'function vigila(){suelta();if(h>=F||L)return;m=new w.MutationObserver(function(){suelta();'
+           'function vigila(){' + INICIO_VIGILA + 'suelta();if(h>=F||L)return;m=new w.MutationObserver(function(){suelta();'
            'if(h>=F)m.disconnect()});m.observe(d.documentElement,{childList:true,subtree:true})}'
-           'A.call(d,"DOMContentLoaded",function(){L=1;if(m)m.disconnect();if(!e)suelta()});'
+           + AL_LEER +
            'if(!d.prerendering)return vigila();e=1;'
            'guarda(w.Node.prototype,"appendChild",0);guarda(w.Node.prototype,"insertBefore",0);'
            'guarda(w.Element.prototype,"append",-1);guarda(w.Element.prototype,"prepend",-1);'
@@ -980,6 +1012,33 @@ GUARDIA = ('<script data-cvd-guardia>(function(d,w){var F=@F@,h=0,q=[],e=0,L=0,m
            'if(x[3]==="insertBefore")try{x[1].appendChild(x[2][0])}catch(y2){}}})};'
            'w.requestAnimationFrame(function(){w.setTimeout(g,0)});w.setTimeout(g,200)},{once:true})'
            '})(document,window);</script>')
+
+
+# El listado necesita la primera petición para comparar los productos y detectar el final.
+# Solo se limita el adelanto opcional. Se conservan las llamadas con devolución, los filtros,
+# la restauración de página y el control de peticiones en curso del propio módulo.
+LISTADO = (
+    'try{if(w.jQuery)w.jQuery(function(){try{(function(k){'
+    'if(!k||k.cvdLista||!["1.1.13","2.1.4"].includes(k.VERSION)||k.CURRENT_PAGE!==1'
+    '||k.SANDBOX_MODE||typeof k.getProductsPage!=="function"'
+    '||typeof k.prefetchMultipleProductPages!=="function")return;'
+    'var previo=k.prefetchMultipleProductPages,pedir=k.getProductsPage;'
+    'k.getProductsPage=function(a){'
+    'if(a&&!a.callback&&a.page===0&&k.current_page_top===1)return false;'
+    'if(a&&!a.callback&&k.page_cache&&k.page_cache[a.page]&&k.page_cache[a.page].loaded===false)return false;'
+    'return pedir.apply(this,arguments)};'
+    'k.prefetchMultipleProductPages=function(a){'
+    'if(!a||a.number!==3||a.callback||!k.page_cache||typeof k.current_page_bottom!=="number"'
+    '||!k.page_cache[1]||!k.page_cache[1].loaded)return previo.apply(this,arguments);'
+    'var sig=k.current_page_bottom+1;'
+    'if(a.page>sig||a.page+3<=sig)return previo.apply(this,arguments);'
+    'if(k.page_cache[sig]||k.waiting_for_next_page)return;'
+    'var lista=d.querySelector("#js-product-list");'
+    'if(!lista)return previo.apply(this,arguments);'
+    'if(lista.getBoundingClientRect().bottom>w.innerHeight*2)return;'
+    'return previo.call(this,{page:sig,number:1})};'
+    'k.cvdLista=true})(w.kiwik&&w.kiwik.infinitescroll)}catch(ignorado){}})}catch(ignorado){}'
+)
 
 
 class Pagina:
@@ -1396,7 +1455,8 @@ class Pagina:
             partes += [html[pos:m.start()], '<script type="text/cvd-tras-pintado"%s>%s</script>'
                        % (''.join(' ' + n for n in nuevo), m.group(2))]
             pos = m.end()
-        self.aplazados, self.precargas = len(elegidos), precargas
+        # Los enlaces redundantes no aceleran la descarga. Cada script conserva su ejecución original.
+        self.aplazados, self.precargas = len(elegidos), (list(dict.fromkeys(precargas)) if CARGA else precargas)
         self.hechos.append('tras %d' % len(elegidos))
         return ''.join(partes) + html[pos:]
 
@@ -1419,7 +1479,12 @@ class Pagina:
         if not (self.aplazados or (self.diferir and self.barreras)):
             return html
         fin = _fin_cuerpo(html)
-        html = html[:fin] + CARGADOR + html[fin:]
+        cargador = CARGADOR
+        if (CARGA and self.aplazados and 'kiwik.infinitescroll.VERSION' in html
+                and re.search(r'<body\b[^>]*\sid=["\']category["\']', html, re.I)):
+            cargador = cargador.replace('if(w.cvdLiberar)', LISTADO + 'if(w.cvdLiberar)')
+            self.hechos.append('listado')
+        html = html[:fin] + cargador + html[fin:]
         # Los aplazados se piden en cuanto están las hojas, no cuando les toca ejecutarse: en un móvil lento el aviso de
         # cookies (que pinta el paquete del pie, y es el LCP) salía hasta 1,8 s más tarde que sin el sistema. Justo
         # detrás de la barrera, sin esperar a leer el resto de la página; y desde un <template>, porque como enlaces
@@ -1428,7 +1493,7 @@ class Pagina:
         if self.precargas:
             bloque = '<template data-cvd-precargas>%s</template>' % ''.join(self.precargas) + PRECARGAR
             sitio = html.find(HOJAS_PUESTAS)
-            sitio = sitio + len(HOJAS_PUESTAS) if sitio >= 0 else html.rfind(CARGADOR)
+            sitio = sitio + len(HOJAS_PUESTAS) if sitio >= 0 else html.rfind(cargador)
             html = html[:sitio] + bloque + html[sitio:]
         if self.aplazados:
             primero = next(_guiones(html)).start()
@@ -1468,6 +1533,53 @@ class Pagina:
             return html
         self.hechos.append('guardia')
         return html[:primero] + GUARDIA.replace('@F@', str(self.fueras)) + html[primero:]
+
+    def anticipar(self, html):
+        """Un icono del tema y una foto principal como máximo, sin alterar los recursos originales."""
+        if not CARGA:
+            return html
+        fin = _fin_cabeza(html)
+        if fin < 0 or '<base' in _minusculas(html) or 'data-cvd-anticipo' in html:
+            return html
+        cab = html[:fin]
+        # Los enlaces solo apuntan a rutas estáticas del mismo origen, sin parámetros ni variantes.
+        enlaces = []
+        for estilo in re.finditer(r'<style data-cvd-critico>(.*?)</style>', cab, re.S):
+            if _inerte(html, estilo.start()):
+                continue
+            for cara in re.findall(r'@font-face\s*\{[^{}]*\}', estilo[1], re.I):
+                if _familia(cara) not in ('material icons', 'fontello') or 'unicode-range' in cara.lower():
+                    continue
+                m = re.search(r'url\(["\']?(/themes/[\w./-]+\.woff2)["\']?\)', cara)
+                if m and '..' not in m[1] and 'local(' not in cara and m[1] not in cab[:estilo.start()]:
+                    enlaces.append('<link data-cvd-anticipo rel="preload" as="font" type="font/woff2"'
+                                   ' crossorigin href="%s">' % m[1])
+                    break
+            if enlaces:
+                break
+        bajo = _minusculas(html)
+        for i in _reales(html, r'<img(?![\w-])'):
+            m = ETIQUETA.match(html, i)
+            if not m or i < fin:
+                continue
+            atr = atributos(m[2])
+            if atr.get('fetchpriority', '').lower() != 'high':
+                continue
+            src = atr.get('src', '')
+            if (not set(atr) & (PEREZOSAS | {'srcset', 'crossorigin', 'referrerpolicy', 'sizes'})
+                    and atr.get('loading') != 'lazy' and bajo.rfind('<picture', 0, i) <= bajo.rfind('</picture', 0, i)
+                    and re.fullmatch(r'(?:https://' + re.escape(self.maquina) + r')?/(?!/)[\w./%-]+\.(?:png|jpe?g|webp|avif)', src, re.I)
+                    and '..' not in src and src not in cab):
+                enlaces.append('<link data-cvd-anticipo rel="preload" as="image" fetchpriority="high" href="%s">' % src)
+            break
+        if not enlaces:
+            return html
+        # Después de las etiquetas meta y antes de los estilos críticos cuando sea posible.
+        sitio = cab.find('<style data-cvd-critico>')
+        if sitio < 0 or _inerte(html, sitio) or '<meta' in bajo[sitio:fin]:
+            sitio = fin
+        self.hechos.append('anticipo %d' % len(enlaces))
+        return html[:sitio] + ''.join(enlaces) + html[sitio:]
 
     def sellar(self, html):
         """18/12/2026: «?v=» con la huella de los ficheros a los guiones y hojas propios de módulos y tema que van sin
@@ -1520,7 +1632,7 @@ class Pagina:
         html = self.imagen(self.fuentes(self.abajo(self.estilos(self.en_linea(self.prioridad(html))))))
         html = self.cargador(self.barrera(self.aplazar(self.fuera(html))))
         # Lo último: lo de antes reconoce los ficheros por su dirección sin parámetros.
-        return self.sellar(self.guardia(self.reservar(html)))
+        return self.sellar(self.anticipar(self.guardia(self.reservar(html))))
 
 # ------------------------------------------------------------------------------------------------ el servidor
 
@@ -1639,6 +1751,8 @@ class Optimizador(BaseHTTPRequestHandler):
             conexion.close()
 
     def arreglar(self, datos, csp):
+        # Antes que nada y fuera del try: si lo demás falla, la página sale igualmente sin datos de otro visitante.
+        datos = por_visitante(datos.decode('utf-8', 'surrogateescape')).encode('utf-8', 'surrogateescape')
         try:
             with TURNO:
                 antes = time.monotonic()

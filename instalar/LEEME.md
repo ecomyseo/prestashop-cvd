@@ -244,7 +244,7 @@ Alrededor del borde, para que la página entera (no solo el HTML) llegue antes:
   cambia (los ficheros combinados de PrestaShop, las fotos de producto, las fuentes) y una hora para el resto.
 - **Precarga**: una cabecera `Speculation-Rules` le dice al navegador que **descargue** la página a la que va el
   visitante en cuanto apunta al enlace (`prefetch` con `eagerness: eager`; en Chrome, nada más ponerse encima con el
-  ratón y, en el móvil, según lo que se ve en pantalla). Solo se precargan páginas que salen de la copia; el resto (cerrar sesión, carrito) se
+  ratón y, en el móvil, según lo que se ve en pantalla). Solo se precargan páginas aptas para la caché. Si falta una copia, la precarga puede consultar a la tienda. El resto (cerrar sesión, carrito) se
   rechaza sin llegar a PrestaShop. Las reglas se sirven como `application/speculationrules+json`: con otro tipo, Chrome
   las descarta sin avisar (hasta esta versión se servían como `application/json` y la precarga no llegó a funcionar
   nunca); la instalación comprueba el tipo y para si no es ese.
@@ -470,7 +470,7 @@ bash instalar/optimizar.sh instalar cvd --plataforma=prestashop --raiz=/var/www/
 | `--tienda=ID` | vacío (una sola tienda) | Multitienda: el `id_shop` de la tienda que sirve este borde (con su dominio en `--host`). Las demás tiendas de la base de datos siguen yendo directas a PrestaShop. Sin esta opción, una base de datos con varias tiendas activas no se instala. Un cambio de datos en cualquiera de las tiendas renueva también esta caché (más renovaciones, nunca una página vieja). |
 | `--cache-dir=DIR` | `/var/cache/nginx/cvd-<nombre>` | Carpeta de la caché, para ella sola. |
 | `--cache-tamano=2g` | `2g` | Tamaño máximo en disco. |
-| `--sin-uso=1d` | `1d` | Lo que aguanta en disco una copia que nadie pide (fotos y ficheros valen días). |
+| `--sin-uso=1d` | `1d` | Tiempo sin accesos antes de retirar una copia del disco. Admite segundos, minutos, horas o días hasta 3650 días. Con 0, la copia queda disponible para su retirada en la siguiente limpieza tras el último acceso. |
 | `--agrupar=60` | `0` | Segundos mínimos entre dos versiones por cambios de datos. Para tiendas con sincronizaciones que escriben a cada momento: durante la ráfaga un dato puede verse hasta ese tiempo atrás; un cambio suelto sigue saliendo al momento. |
 | `--tope=1h` | `1h` | Lo más que vive una copia aunque no cambie nada (ver abajo). |
 | `--cuerpo=64m` | `64m` | Tamaño máximo de lo que se envía a la tienda (subidas). |
@@ -494,7 +494,7 @@ bash instalar/optimizar.sh instalar cvd --plataforma=prestashop --raiz=/var/www/
 | `--compresor=IP:PUERTO` | `127.0.0.1:8095` | Servidor interno que comprime CSS, JS y fuentes. |
 | `--compresor-html=IP:PUERTO` | `127.0.0.1:8096` | Servidor interno que comprime las páginas. |
 | `--origen-marca=IP:PUERTO` | `127.0.0.1:8099` | Si ya había origen: el que se crea al lado, igual, con la marca delante. |
-| `--webp=IP:PUERTO` o `no` | `127.0.0.1:8097` | Conversor de fotos a WebP. Necesita Python 3 con Pillow. |
+| `--webp=IP:PUERTO` o `no` | `127.0.0.1:8097` | Conversor de fotos a WebP. Necesita Python 3 con Pillow. Limita a seis las lecturas completas en memoria. Si las seis están ocupadas y falta la longitud, admite una reserva en un fichero temporal privado de hasta 16 MiB. Si no puede validar la respuesta, devuelve 502 sin almacenarla. |
 | `--webp-calidad=82` | `82` | Calidad de esas fotos, de 1 a 100. |
 | `--optimizador=IP:PUERTO` o `no` | `127.0.0.1:8098` | Optimizador de páginas (estilos críticos y guiones pequeños dentro). Necesita Python 3.7. |
 | `--optimizador-imagen=10240` | `10240` | Bytes como máximo de la foto principal que viaja dentro de la página; `0`, ninguna. |
@@ -660,7 +660,12 @@ Si `--mariadb-defaults` apunta a un fichero cuya ruta lleva `%`, `$`, `"` o `\`,
 instala (systemd interpretaría esos caracteres): se avisa al instalar y hay que reparar a mano o mover el fichero.
 
 Las tablas que no cambian lo que se ve (estadísticas, conexiones, registros, carritos) están en
-`plantillas/excluidas-prestashop.txt`: escribir en ellas no invalida la caché.
+`plantillas/excluidas-prestashop.txt`: las escrituras en ellas mantienen la caché vigente.
+
+Al instalar o actualizar los disparadores, el instalador añade el contador de precios a las mismas 16 filas de versiones.
+El vigilante revisa el calendario de precios especiales cada 30 segundos y cuando cambia ese contador. En instalaciones
+anteriores o durante una reparación incompleta mantiene la comprobación por cada cambio general. Para activar el ahorro
+hay que actualizar también los disparadores y reiniciar el vigilante tras la actualización.
 
 ### El tope
 
@@ -718,7 +723,7 @@ página, se renueva como siempre. Pasada la ventana, o sin latido del vigilante,
 
 - **Encendido por defecto con 180 s.** Durante esos segundos puede verse un precio, un texto o un «agotado» de hasta
   esa antigüedad. Entre 120 y 300 s va bien en tiendas con sincronizaciones frecuentes; en una tienda que cambia el
-  precio y exige verlo al instante, apágalo con `--respaldo=0`.
+  precio y exige verlo al instante, utiliza `--respaldo=0` y `--agrupar=0`.
 - Las fichas cuyo **stock** ha cambiado no salen de la copia vieja (llevan la versión de su grupo en la clave).
 - Las peticiones del calentador se saltan el respaldo: siempre piden la versión nueva.
 - Una racha más larga que la ventana pierde el beneficio pasados esos segundos; no se renueva sola en segundo plano.
@@ -777,6 +782,11 @@ Primero se devuelve el servidor público a como estaba; después:
 ```sh
 bash instalar/optimizar.sh quitar cvd --nombre=tienda
 ```
+
+En cPanel, Nginx puede quedarse escuchando en los puertos retirados hasta que se reinicie. `quitar` lo avisa y solo
+reinicia Nginx si se le añade `--reiniciar-nginx` (un corte breve para todas las webs del servidor).
+Se comprueban los puertos y su titularidad antes del reinicio. Si falta el inventario previo se cancela el reinicio.
+Después se comparan las direcciones de escucha. La respuesta HTTP de cada tienda se comprueba por separado.
 
 Si el servidor público sigue apuntando al borde, `quitar` se niega (la tienda daría error 502); `--forzar` lo hace de
 todas formas. Quita la reparación automática, el calentador, el conversor WebP, el optimizador, el vigilante y el borde, recarga PHP-FPM antes de borrar la

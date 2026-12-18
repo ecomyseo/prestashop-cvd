@@ -364,7 +364,7 @@ opciones_usadas() {
     local o r=''
     for o in $(printf '%s\n' "${!OPT[@]}" | sort); do
         case $o in
-        si | plataforma | raiz | nombre | instalar-paquetes | acepto-*) ;;
+        si | plataforma | raiz | nombre | instalar-paquetes | reiniciar-nginx | acepto-*) ;;
         *) tiene "$o" && r="$r${r:+ }$o" ;;
         esac
     done
