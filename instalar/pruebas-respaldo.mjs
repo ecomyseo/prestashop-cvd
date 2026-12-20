@@ -35,7 +35,7 @@ function peticion(args) {
     return {args, headersIn: {}, headersOut: {}, codigo: 0, cuerpo: '', return(c, t) { this.codigo = c; this.cuerpo = t || ''; }};
 }
 const pedir = (m, f, args) => { const r = peticion(args || {}); m[f](r); return r; };
-const poner = (m, v) => pedir(m, 'poner', {v}).codigo;
+const poner = (m, v, motivo = '') => pedir(m, 'poner', {v, m: motivo}).codigo;
 const resp = (m) => m.respaldo(peticion({}));
 const ver = (m) => m.version(peticion({}));
 const nac = (m) => ver(m).split('.').slice(-1)[0];
@@ -100,6 +100,19 @@ poner(con, 'b2');
 const antesDelGrupo = resp(con);
 pedir(con, 'grupos', {v: '3:y8'});
 igual('ni toca el respaldo del cambio general', resp(con), antesDelGrupo);
+
+for (const motivo of ['datos,comercial', 'hora', 'inicio', 'datos,tablas']) {
+    datos.clear();
+    poner(con, 'uno', 'inicio');
+    poner(con, 'dos', 'datos');
+    igual('un cambio ordinario abre la ventana', resp(con).startsWith('uno.'), true);
+    poner(con, 'tres', motivo);
+    igual(motivo + ' cierra el respaldo anterior', resp(con), '');
+    poner(con, 'tres', motivo);
+    igual(motivo + ' no abre respaldo al confirmar el latido', resp(con), '');
+    poner(con, 'cuatro', 'datos');
+    igual('solo se puede respaldar con una versión posterior al cambio crítico', resp(con).startsWith('tres.'), true);
+}
 
 // --- Con respaldo apagado (0).
 datos.clear();

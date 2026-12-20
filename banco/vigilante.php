@@ -363,15 +363,31 @@ function pedirReparacion(array $cfg, array $faltan): bool
     return @file_put_contents($cfg['reparar'], $texto) === strlen($texto);
 }
 
-/** Una instalación anterior o una reparación a medias conserva la consulta por cada cambio general. */
-function contadorPrecios(PDO $pdo, array $cfg): bool
+/** En una instalación anterior o en reparación pueden faltar los contadores de PrestaShop. */
+function contadoresPrestaShop(PDO $pdo, array $cfg): array
 {
     if (!$cfg['prestashop']) {
-        return false;
+        return [];
     }
     $fila = $pdo->query('SELECT * FROM `' . $cfg['esquema'] . '`.version WHERE id = 0')->fetch(PDO::FETCH_ASSOC);
 
-    return is_array($fila) && array_key_exists('precios', $fila);
+    return is_array($fila) ? array_intersect(['precios', 'comercial', 'traducciones'], array_keys($fila)) : [];
+}
+
+/** Envía solo los contadores de los idiomas existentes. Las rutas sin prefijo usan la suma de todos. */
+function versionIdiomas(PDO $pdo, array $cfg): string
+{
+    $tabla = '`' . $cfg['tienda'] . '`.`' . $cfg['prefijo'] . 'lang`';
+    $sql = 'SELECT LOWER(l.iso_code), SUM(i.v) FROM `' . $cfg['esquema'] . '`.idioma i'
+        . ' INNER JOIN ' . $tabla . ' l ON l.id_lang = i.id_lang GROUP BY LOWER(l.iso_code) ORDER BY LOWER(l.iso_code)';
+    $idiomas = [];
+    foreach ($pdo->query($sql)->fetchAll(PDO::FETCH_NUM) as [$iso, $contador]) {
+        if (preg_match('/^[a-z]{2,3}(?:-[a-z]{2,5})?$/D', $iso) && preg_match('/^[0-9]{1,20}$/D', (string) $contador)) {
+            $idiomas[] = $iso . ':' . $contador;
+        }
+    }
+
+    return implode(',', $idiomas);
 }
 
 function revisarCalendario(?string $actual, ?string $previo, array $motivo, float $transcurrido): bool
@@ -382,25 +398,37 @@ function revisarCalendario(?string $actual, ?string $previo, array $motivo, floa
 }
 
 /** Partes de la firma: datos confirmados, etiquetas y vaciados de la caché de AIFEC, y tablas de la tienda. */
-function firma(PDO $pdo, array $cfg, string $tablas, ?string &$precios = null): array
+function firma(PDO $pdo, array $cfg, string $tablas, ?string &$precios = null, ?string &$comercial = null): array
 {
     $etiquetas = @md5_file($cfg['cache'] . '/tags.php');
     $grupos = $cfg['cubos'] > 0 ? 'SUM(cubos)' : '0';
-    $contador = !empty($cfg['contador_precios']) ? 'SUM(precios)' : 'NULL';
-    [$datos, $cubos, $precios] = $pdo->query('SELECT SUM(v), ' . $grupos . ', ' . $contador
+    $contadores = $cfg['contadores'] ?? [];
+    $contador = in_array('precios', $contadores, true) ? 'SUM(precios)' : 'NULL';
+    $contadorComercial = in_array('comercial', $contadores, true) ? 'SUM(comercial)' : 'NULL';
+    $contadorTraducciones = in_array('traducciones', $contadores, true) ? 'SUM(traducciones)' : '0';
+    [$datos, $cubos, $precios, $comercial, $traducciones] = $pdo->query('SELECT SUM(v), ' . $grupos . ', ' . $contador
+        . ', ' . $contadorComercial . ', ' . $contadorTraducciones
         . ' FROM `' . $cfg['esquema'] . '`.version')->fetch(PDO::FETCH_NUM);
     $precios = $precios === null ? null : (string) $precios;
+    $comercial = $comercial === null ? null : (string) $comercial;
 
     return [
         'datos' => (string) $datos,
         // Una venta que solo cambia las unidades de un producto sube «cubos», no «datos»: se renueva su grupo.
         'cubos' => (string) $cubos,
+        'idiomas' => (string) $traducciones,
         'etiquetas' => $etiquetas === false ? '-' : $etiquetas,
         'centinela' => centinela($cfg),
         'tablas' => $tablas,
         // Los ficheros de módulos y temas que sirve Nginx (ver rastrear).
         'ficheros' => (string) ($cfg['huella_ficheros'] ?? ''),
     ];
+}
+
+/** En ausencia del contador fiable, cualquier cambio general de PrestaShop puede afectar al catálogo. */
+function invalidacionComercial(?string $actual, ?string $previo, array $motivo): bool
+{
+    return $actual !== $previo || ($actual === null && in_array('datos', $motivo, true));
 }
 
 /**
@@ -680,6 +708,7 @@ $ultimoPedido = 0.0;
 $pedidoListas = 0.0;
 // El último grupo de precios ajeno que se ha dicho en el registro.
 $grupoVisto = 0;
+$selloIdiomas = '';
 registro('arranca: tienda ' . $cfg['tienda'] . ', contadores ' . $cfg['esquema'] . ', caché ' . $cfg['cache'] . ', cada '
     . $cfg['intervalo_ms'] . ' ms, eco ' . $cfg['eco_ms'] . ' ms' . ($cfg['apagada_si'] !== '' ? ', con condición de apagado' : '')
     . ($cfg['geo_base'] !== '' ? ', redes de ' . $cfg['geo_base'] : ''));
@@ -689,8 +718,10 @@ while (true) {
     try {
         if ($pdo === null) {
             $pdo = conectar($cfg);
-            $cfg['contador_precios'] = contadorPrecios($pdo, $cfg);
+            $cfg['contadores'] = contadoresPrestaShop($pdo, $cfg);
             $precioPrevio = null;
+            $comercialPrevio = null;
+            $selloIdiomas = '';
             $ultimoLimite = 0.0;
             $ultimaRevision = 0.0;
             $ultimoDiccionario = 0.0;
@@ -774,21 +805,31 @@ while (true) {
             $cfg['huella_ficheros'] = rastrear($rastro, dirname($cfg['cache'], 3), $ahora, 0.02, $limpieza);
         }
         if ($sano && !$pausa) {
-            $actual = firma($pdo, $cfg, $tablas, $precioActual);
+            $actual = firma($pdo, $cfg, $tablas, $precioActual, $comercialActual);
             $motivo = [];
             if ($actual !== $anterior) {
                 $motivo = $anterior === null ? ['inicio'] : array_keys(array_diff_assoc($actual, $anterior));
+                if (in_array('traducciones', $cfg['contadores'], true)
+                    && ($anterior === null || $actual['idiomas'] !== $anterior['idiomas'] || in_array('tablas', $motivo, true))) {
+                    $selloIdiomas = versionIdiomas($pdo, $cfg);
+                    $ultimoLatido = 0.0;
+                }
                 if (in_array('datos', $motivo, true)) {
                     if ($cfg['eco_ms'] > 0) {
                         $eco = $ahora + $cfg['eco_ms'] / 1000;
                     }
                 }
                 $anterior = $actual;
+                $motivo = array_values(array_diff($motivo, ['idiomas']));
             } elseif ($eco !== null && $ahora >= $eco) {
                 $motivo = ['eco'];
                 $eco = null;
             }
             if ($cfg['prestashop']) {
+                if (invalidacionComercial($comercialActual, $comercialPrevio, $motivo)) {
+                    $motivo[] = 'comercial';
+                }
+                $comercialPrevio = $comercialActual;
                 if (revisarCalendario($precioActual, $precioPrevio, $motivo, $ahora - $ultimoLimite)) {
                     $limite = proximoLimite($pdo, $cfg);
                     $precioPrevio = $precioActual;
@@ -828,13 +869,15 @@ while (true) {
                             $ecoCubos = array_values(array_unique(array_merge($ecoCubos, $cambiados)));
                             $ecoCubosCuando = $ahora + $cfg['eco_ms'] / 1000;
                         }
+                    } else {
+                        $motivo[] = 'comercial';
                     }
                 }
             }
             if ($ecoCubosCuando !== null && $ahora >= $ecoCubosCuando) {
                 $marca = $arranque . '.' . base_convert((string) ++$cn, 10, 36);
                 if (!avisarCubos($cfg, $ecoCubos, $marca)) {
-                    $motivo[] = 'eco';
+                    $motivo[] = 'comercial';
                 }
                 $ecoCubos = [];
                 $ecoCubosCuando = null;
@@ -852,7 +895,7 @@ while (true) {
             }
             $sello = selloFicheros($cfg['huella_ficheros'] ?? '', $actual['centinela'], $limpieza);
             $sello = $sello === '' ? '' : '&f=' . $sello;
-            if ($ahora - $ultimoLatido >= 1.0 && nginx($cfg, '/v?v=' . $version . '&m=' . $porQue . $sello)) {
+            if ($ahora - $ultimoLatido >= 1.0 && nginx($cfg, '/v?v=' . $version . '&m=' . $porQue . $sello . '&l=' . $selloIdiomas)) {
                 $ultimoLatido = $ahora;
             }
         }

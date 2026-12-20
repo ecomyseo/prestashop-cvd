@@ -42,6 +42,7 @@ import bisect
 import functools
 import hashlib
 import http.client
+import json
 import os
 import re
 import sys
@@ -66,23 +67,45 @@ SALTOS = {'connection', 'keep-alive', 'transfer-encoding', 'content-length', 'pr
 TURNO = threading.Semaphore(max(1, (os.cpu_count() or 2) - 1))
 
 # Lo que un módulo calcula en PHP para cada visitante sale igual para todos en una página guardada (18/12/2026: el
-# event_id de view_item y el session_id de DataLayer Tag Manager). Aquí se deja que lo calcule cada navegador. Solo en
-# la línea de esa variable, que Media::addJsDef pinta como JavaScript; las visitas directas no pasan por aquí.
-DATOS_GTM = re.compile(r'^[ \t]*var gtm_ecommerce_data = .*$', re.M)
-ID_DE_VISTA = re.compile(r'"event_id":"ps_view_[0-9]+_[0-9a-f]{8}"')
-ID_DE_VISTA_JS = '"event_id":"ps_view_"+Date.now()+"_"+Math.random().toString(36).slice(2,10)'
-# Lo mismo que hace el módulo en PHP (readsession) con la cookie _ga_ de GA4.
-SESION_JS = r'((document.cookie.match(/(?:^|; )_ga_[^=]*=GS\d+\.\d+\.s?(\d+)/)||[])[1]||"")'
-VAR_SESION = re.compile(r'^([ \t]*var session_id = )""(?=;)', re.M)
+# event_id de view_item y el session_id de DataLayer Tag Manager). Se sustituyen únicamente dentro de la declaración
+# JSON de Media::addJsDef, sin depender de que el objeto esté escrito en una sola línea.
+DATOS_GTM = re.compile(r'^[ \t]*var[ \t]+gtm_ecommerce_data\s*=\s*', re.M)
+ID_DE_VISTA = re.compile(r'([,{]\s*"event_id"\s*:\s*)"ps_view_[0-9]+_[0-9a-f]{8}"')
+ID_DE_VISTA_JS = '"ps_view_"+Date.now()+"_"+Math.random().toString(36).slice(2,10)'
+SESION_VACIA = re.compile(r'([,{]\s*"session_id"\s*:\s*)""')
+VAR_SESION = re.compile(r'^(\s*var\s+session_id\s*=\s*)""(?=\s*;)', re.M)
+PROPIEDAD_GA4 = re.compile(r'''^[ \t]*var[ \t]+idgav4\s*=\s*["']G-([A-Z0-9]{2,20})["'][ \t]*;''', re.M)
+FIN_JSON = re.compile(r'\s*;')
+JSON_GTM = json.JSONDecoder()
 
 
 def por_visitante(html):
     if '/modules/datalayertagmanager/' not in html:
         return html
 
-    def linea(m):
-        return ID_DE_VISTA.sub(lambda _: ID_DE_VISTA_JS, m.group(0)).replace('"session_id":""', '"session_id":' + SESION_JS)
-    return VAR_SESION.sub(lambda m: m.group(1) + SESION_JS, DATOS_GTM.sub(linea, html))
+    propiedad = PROPIEDAD_GA4.search(html)
+    if propiedad and propiedad.group(1) != 'XXXXXX':
+        cookie = '_ga_' + propiedad.group(1)
+        sesion = rf'((document.cookie.match(/(?:^|;\s*){cookie}=GS\d+\.\d+\.s?(\d+)/)||[])[1]||"")'
+    else:
+        # Con varias propiedades y sin conocer la configurada, solo se rellena si todas tienen la misma sesión.
+        sesion = (r'(function(){var s="",a=document.cookie.match(/(?:^|;\s*)_ga_[^=;]+=GS\d+\.\d+\.s?\d+/g)||[];'
+                  r'for(var i=0;i<a.length;i++){var n=a[i].match(/=GS\d+\.\d+\.s?(\d+)$/)[1];'
+                  r'if(s&&s!==n)return "";s=n;}return s;})()')
+
+    partes, anterior = [], 0
+    for inicio in DATOS_GTM.finditer(html):
+        try:
+            datos, final = JSON_GTM.raw_decode(html, inicio.end())
+        except ValueError:
+            continue
+        if not isinstance(datos, (dict, list)) or not FIN_JSON.match(html, final):
+            continue
+        texto = ID_DE_VISTA.sub(lambda m: m.group(1) + ID_DE_VISTA_JS, html[inicio.end():final])
+        partes.extend((html[anterior:inicio.end()], SESION_VACIA.sub(lambda m: m.group(1) + sesion, texto)))
+        anterior = final
+    partes.append(html[anterior:])
+    return VAR_SESION.sub(lambda m: m.group(1) + sesion, ''.join(partes))
 
 
 class Saltar(Exception):

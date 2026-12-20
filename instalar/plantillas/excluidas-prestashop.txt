@@ -13,7 +13,7 @@ module_history
 # si tiene que estar al minuto, borra esta línea y vuelve a instalar (cada venta renovará entonces toda la caché).
 product_sale
 # Registros del módulo de analítica y consentimiento (datalayertagmanager): una fila por visitante, pedido o carrito.
-datalayer_consent datalayer_orders datalayer_carts datalayer_gads_log
+datalayer_consent datalayer_orders datalayer_carts datalayer_gads_log datalayer_meta_view
 # Colas y registros internos: sincronización de PrestaShop con su nube (ps_eventbus), envíos de GLS y pagos de Redsys.
 eventbus_incremental_sync eventbus_live_sync eventbus_type_sync eventbus_job eventbus_deleted_objects
 gls_envios gls_envios_backup gls_parcels gls_shopreturn redsys_transaction

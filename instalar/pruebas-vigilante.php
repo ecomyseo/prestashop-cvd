@@ -9,7 +9,7 @@ $codigo = (string) file_get_contents($origen);
 $mal = 0;
 
 $funciones = "<?php\n\ndeclare(strict_types=1);\n\n";
-foreach (['condicionDeApagado', 'redesAlDia', 'catalogo', 'claseDeTabla', 'grupoAjeno', 'agrupar', 'nginx', 'firma', 'centinela', 'contadorPrecios', 'revisarCalendario', 'avisarCubos', 'rastrear', 'selloFicheros'] as $nombre) {
+foreach (['condicionDeApagado', 'redesAlDia', 'catalogo', 'claseDeTabla', 'grupoAjeno', 'agrupar', 'nginx', 'firma', 'centinela', 'contadoresPrestaShop', 'invalidacionComercial', 'versionIdiomas', 'revisarCalendario', 'avisarCubos', 'rastrear', 'selloFicheros'] as $nombre) {
     if (!preg_match('/^function ' . $nombre . '\(.*?^\}\R/ms', $codigo, $m)) {
         fwrite(STDERR, "no encuentro la función $nombre en $origen\n");
         exit(1);
@@ -67,7 +67,7 @@ if (strpos($codigo, "nginx(\$cfg, '/aviso?g=' . \$grupo);") === false
 }
 
 // Lo que /resumen cuenta lo manda el vigilante: qué falta y por qué dio la versión.
-foreach (["nginx(\$cfg, '/aviso?d=' . rawurlencode(", "nginx(\$cfg, '/v?v=' . \$version . '&m=' . \$porQue . \$sello)",
+foreach (["nginx(\$cfg, '/aviso?d=' . rawurlencode(", "nginx(\$cfg, '/v?v=' . \$version . '&m=' . \$porQue . \$sello . '&l=' . \$selloIdiomas)",
     "\$porQue = implode(',', \$motivo);"] as $trozo) {
     if (strpos($codigo, $trozo) === false) {
         echo "el vigilante no manda a /resumen: $trozo\n";
@@ -340,16 +340,22 @@ $ajustes = ['prestashop' => true, 'esquema' => 'main', 'cache' => $carpeta, 'cub
 foreach (['anterior', 'instalando', 'activo'] as $fase) {
     if ($fase === 'instalando') {
         $bd->exec('ALTER TABLE version ADD COLUMN precios INTEGER DEFAULT NULL');
+        $bd->exec('ALTER TABLE version ADD COLUMN comercial INTEGER DEFAULT NULL');
     } elseif ($fase === 'activo') {
-        $bd->exec('UPDATE version SET precios = 0');
+        $bd->exec('UPDATE version SET precios = 0, comercial = 0');
     }
-    $ajustes['contador_precios'] = contadorPrecios($bd, $ajustes);
+    $ajustes['contadores'] = contadoresPrestaShop($bd, $ajustes);
     $previo = null;
     $ultima = -60.0;
     $lecturas = 0;
     for ($i = 0; $i < 600; ++$i) {
         $bd->exec('UPDATE version SET v = v + 1');
-        $f = firma($bd, $ajustes, 'tablas', $contador);
+        $f = firma($bd, $ajustes, 'tablas', $contador, $contadorComercial);
+        if (invalidacionComercial($contadorComercial, $contadorComercial, ['datos']) !== ($fase !== 'activo')) {
+            echo "Clasificación comercial incorrecta en $fase\n";
+            ++$mal;
+            break;
+        }
         if (revisarCalendario($contador, $previo, ['datos'], $i / 10 - $ultima)) {
             ++$lecturas;
             $ultima = $i / 10;
@@ -361,11 +367,27 @@ foreach (['anterior', 'instalando', 'activo'] as $fase) {
         ++$mal;
     }
 }
-$bd->exec('UPDATE version SET precios = precios + 1, v = v + 1');
-$nueva = firma($bd, $ajustes, 'tablas', $contador);
+$bd->exec('UPDATE version SET precios = precios + 1, comercial = comercial + 1, v = v + 1');
+$nueva = firma($bd, $ajustes, 'tablas', $contador, $comercialNuevo);
 if (!revisarCalendario($contador, $previo, ['datos'], 0.05)
     || array_keys(array_diff_assoc($nueva, $f)) !== ['datos']) {
     echo "Una oferta debe actualizar el calendario y conservar el aviso general\n";
+    ++$mal;
+}
+$estado = ['pendiente' => ['datos'], 'ultima' => 100.0, 'suelto' => false];
+if (!invalidacionComercial($comercialNuevo, $contadorComercial, ['datos'])
+    || agrupar(['datos', 'comercial'], $estado, 101.0, 60.0) !== ['datos', 'comercial']) {
+    echo "Una invalidación comercial se ha quedado esperando a la agrupación\n";
+    ++$mal;
+}
+$bd->exec('CREATE TABLE idioma (id_lang INTEGER, v INTEGER)');
+$bd->exec('CREATE TABLE lang (id_lang INTEGER, iso_code TEXT)');
+$bd->exec("INSERT INTO lang VALUES (1,'es'),(2,'pt'),(3,'no válido')");
+$bd->exec('INSERT INTO idioma VALUES (2,1),(3,1)');
+$ajustes['tienda'] = 'main';
+$ajustes['prefijo'] = '';
+if (versionIdiomas($bd, $ajustes) !== 'pt:1') {
+    echo "La versión de traducciones debe incluir solo el idioma editado\n";
     ++$mal;
 }
 
