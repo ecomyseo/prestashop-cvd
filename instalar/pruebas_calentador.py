@@ -19,6 +19,23 @@ def mal(texto):
     sys.exit(1)
 
 
+def de_gzip_a_brotli():
+    """22/12/2026: el borde de una tienda con lo aprendido en gzip pasa a brotli. Las calientes siguen siéndolo; si ya
+    hay algo aprendido en brotli, lo de gzip es de quien no lo admite y no se toca."""
+    filas = [['/a', 'd', 'gzip', 5.0, time.time()], ['/b', 'm', '', 3.0, time.time()]]
+    for cod, mas, espera in (('br', [], {('/a', 'd', 'br'), ('/b', 'm', '')}), ('gzip', [], {('/a', 'd', 'gzip'), ('/b', 'm', '')}),
+                             ('br', [['/c', 'd', 'br', 1.0, time.time()]], {('/a', 'd', 'gzip'), ('/b', 'm', ''), ('/c', 'd', 'br')})):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ['CVD_COD'] = cod
+            try:
+                a = cargar(d, '1h').Aprendizaje()
+            finally:
+                del os.environ['CVD_COD']
+            a.cargar({'puntos': filas + mas})
+            if set(a.puntos) != espera or set(a.calientes) != espera:
+                mal('con %s, lo aprendido queda en %s' % (cod, sorted(a.puntos)))
+
+
 def enchufado():
     """Cada @HUECO@ de la unidad lo rellena cvd.sh, y el tope llega al programa."""
     with open(os.path.join(PLANTILLAS, 'cvd-calentador.service'), encoding='utf-8') as f:
@@ -78,6 +95,7 @@ class Borde:
         self.hasta = {}
         self.frias = 0.0  # lo más que ha pasado una copia caducada hasta rehacerse
         self.pedidas = []
+        self.nunca = ()   # páginas que la tienda no deja guardar
 
     def clave(self, uri, disp):
         m = re.match(r'/(\d+)-', uri)
@@ -85,6 +103,8 @@ class Borde:
 
     def calentar(self, uri, disp, cod):
         self.pedidas.append((self.r.t, uri, disp))
+        if not self.version or uri in self.nunca:
+            return 200, '-', 0.5  # directa a la tienda: no deja copia
         k = self.clave(uri, disp)
         hasta = self.hasta.get(k)
         if hasta is not None and self.r.t < hasta:
@@ -168,6 +188,84 @@ def copias_sin_huecos():
         otras = [u for t, u, _ in borde.pedidas if t >= 2000 and int(u[1:].split('-')[0]) % 4 != 1]
         if otras:
             mal('tras una venta vuelve a pedir fichas de otros grupos: %d' % len(otras))
+
+
+def apagones():
+    """22/12/2026 (una tienda real en un servidor de 2 núcleos): el borde se quedaba unos segundos sin latido 460 veces al
+    día y el calentador volvía a pedir 1.000 páginas en cada una, con las copias intactas."""
+    def montar(d, paginas, calientes, sucesos, fin, lento=False):
+        c = cargar(d, '30d')
+        c.CUBOS = 4
+        c.CONEXIONES = 1
+        escribir_lista(os.path.join(d, 'urls.txt'), paginas, 1000000)
+        with open(os.path.join(d, 'borde.log'), 'w', encoding='ascii') as f:
+            f.write(''.join('%.3f 200 d gzip - %s\n' % (time.time(), u) for u in calientes for _ in range(2)))
+        r = Reloj()
+        borde = Borde(r, 30 * 86400)
+        borde.enchufar(c, d)
+        if lento:
+            # Cada página gasta un segundo: así un apagón cae a mitad de la cola.
+            c.calentar = lambda *clave: (r.wait(1.0), borde.calentar(*clave))[1]
+        r.sucesos = [(t, lambda que=que, valor=valor: setattr(borde, 'version', valor) if que == 'version'
+                      else borde.grupo.__setitem__(que, valor)) for t, que, valor in sucesos]
+        r.fin = fin
+        c.Calentador().bucle()
+        return borde
+
+    fichas = ['/%d-silla.html' % i for i in range(4, 12)]
+    todas = sorted((u, disp) for u in fichas for disp in 'dm')
+    with tempfile.TemporaryDirectory() as d:
+        borde = montar(d, fichas, ['/', '/ropa/'], [
+            (1100.0, 'version', ''), (1104.0, 'version', 'a'),
+            (1200.0, 'version', ''), (1202.0, 1, 'y'), (1204.0, 'version', 'a'),
+            (1300.0, 'version', ''), (1304.0, 'version', 'b')], 1400.0)
+
+        def entre(desde, hasta):
+            return sorted((u, disp) for t, u, disp in borde.pedidas if desde <= t < hasta)
+        if not set(todas) <= set(entre(0, 1100)):
+            mal('al arrancar no pide todas las páginas')
+        if entre(1100, 1200):
+            mal('un apagón corto que acaba con la misma versión hace pedir otra vez %d páginas que siguen guardadas' % len(entre(1100, 1200)))
+        grupo = [(u, disp) for u, disp in todas if int(u[1:].split('-')[0]) % 4 == 1]
+        if entre(1200, 1300) != grupo:
+            mal('una venta durante un apagón corto: pide %r y tocaba solo su grupo' % entre(1200, 1300))
+        if not set(todas) | {('/', 'd'), ('/ropa/', 'd')} <= set(entre(1300, 1400)):
+            mal('un apagón que acaba con otra versión: no vuelve a pedir las páginas')
+    # A mitad de recalentar: la que estaba en marcha va directa a la tienda y no deja copia. Al volver la misma versión
+    # se piden esa y las que faltaban, sin repetir las hechas. Con un apagón más corto que la petición, igual: cuando
+    # contesta, el borde ya está encendido otra vez y el control no dice nada.
+    calientes = ['/ropa/?page=%d' % i for i in range(2, 22)]
+    for vuelve in (1112.0, 1108.6):
+        with tempfile.TemporaryDirectory() as d:
+            borde = montar(d, ['/'], calientes, [
+                (1100.0, 'version', 'b'), (1108.0, 'version', ''), (vuelve, 'version', 'b')], 1200.0, True)
+            hechas = [u for t, u, _ in borde.pedidas if t >= 1100.0 and u != '/']
+            faltan = borde.sin_copia([(u, 'd') for u in calientes])
+            if faltan:
+                mal('un apagón de %.1f s a mitad de recalentar deja sin copia %r' % (vuelve - 1108.0, faltan))
+            if len(hechas) != len(calientes) + 1:
+                mal('un apagón de %.1f s a mitad de recalentar: %d peticiones para %d páginas'
+                    % (vuelve - 1108.0, len(hechas), len(calientes)))
+    # Una página que la tienda no deja guardar no se pide sin parar por eso.
+    with tempfile.TemporaryDirectory() as d:
+        c = cargar(d, '10m')
+        escribir_lista(os.path.join(d, 'urls.txt'), ['/', '/cuenta'], 1000000)
+        r = Reloj()
+        borde = Borde(r)
+        borde.nunca = ('/cuenta',)
+        borde.enchufar(c, d)
+        r.fin = 1000.0 + 4 * 600
+        uno = c.Calentador()
+        uno.bucle()
+        veces = len([1 for _, u, disp in borde.pedidas if (u, disp) == ('/cuenta', 'd')])
+        if not 2 <= veces <= 6:
+            mal('una página que no se guarda nunca se pide %d veces en cuatro caducidades' % veces)
+        # Una que se guardó después de un apagón vuelve a tener su repetición en el siguiente.
+        k = ('/', 'd', 'br')
+        for cache, espera in (('-', c.MARGEN), ('-', c.TOPE + c.MARGEN), ('MISS', c.TOPE + c.MARGEN), ('-', c.MARGEN)):
+            uno.apuntar_caducidad(k, 200, cache, r.t)
+            if uno.vence[k] != r.t + espera:
+                mal('tras contestar %r la vuelve a pedir en %.0f s y tocaba en %.0f' % (cache, uno.vence[k] - r.t, espera))
 
 
 def direcciones_con_tildes():
@@ -340,6 +438,7 @@ def catalogo_a_la_vez():
 
 def main():
     enchufado()
+    de_gzip_a_brotli()
     recursos()
     catalogo_a_la_vez()
     for texto, vale in (('90s', 90), ('5m', 300), ('2h', 7200), ('30d', 2592000), ('120', 120), ('1s', 60), ('', 3600)):
@@ -388,6 +487,7 @@ def main():
         if sorted(entre(r2, r.fin + 1)) != nueva:
             mal('al volver a arrancar no recorre el catálogo una vez')
     copias_sin_huecos()
+    apagones()
     direcciones_con_tildes()
     with tempfile.TemporaryDirectory() as d:
         a = cargar(d, '1h').Aprendizaje()

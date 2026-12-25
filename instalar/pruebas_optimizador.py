@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Pruebas del optimizador de páginas: qué reglas de la hoja entran en lo crítico. python3 pruebas_optimizador.py"""
 import importlib.util
+import io
 import os
 import re
 import shutil
@@ -1044,6 +1045,139 @@ if node:
     r = subprocess.run([node, '-e', guion], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
     if not re.fullmatch(r'ps_view_[0-9]+_[0-9a-z]{1,8} 1797000000 1797000000', r.stdout):
         fallos.append('visitante: el navegador no obtiene un id propio y su sesión (%r %r)' % (r.stdout, r.stderr[:200]))
+
+# 22/12/2026: sin el módulo de Nginx, las páginas en brotli las comprime este programa. De punta a punta, con una tienda de
+# mentira detrás: qué sale comprimido, qué lleva dentro el guion del carrito y qué sigue saliendo como antes. En memoria, sin
+# red: un antivirus que mira el HTTP local (Windows) vacía una respuesta que dice «br» y no lo es.
+PAGINAS = {
+    '/ficha': (200, 'text/html; charset=utf-8', '<html><head><title>ñ</title></HEAD><body>%s<script>"</head>"</script></body></html>' % ('texto ' * 90), None),
+    '/no-hay': (404, 'text/html', '<html><head></head><body>%s</body></html>' % ('no está ' * 60), None),
+    '/datos': (200, 'application/json', '{"a":"%s"}' % ('</head>' * 60), None),
+    '/corta': (200, 'text/html', '<html><head></head></html>', None),
+    '/foto': (200, 'image/webp', 'w' * 900, None),
+    '/hecha': (200, 'text/html', 'z' * 900, 'gzip'),
+    '/mudada': (302, 'text/html', 'm' * 900, None),
+}
+recibidas = []
+
+
+class Tienda:
+    # Hace de http.client.HTTPConnection y de su respuesta.
+    reason = 'x'
+
+    def __init__(self, *a, **k):
+        pass
+
+    def request(self, metodo, ruta, body=None, headers=None):
+        recibidas.append({k.lower() for k in headers})
+        self.status, tipo, texto, cod = PAGINAS[ruta]
+        cuerpo = texto.encode('utf-8')
+        self.cabeceras = [('Content-Type', tipo), ('Content-Length', str(len(cuerpo)))] + ([('Content-Encoding', cod)] if cod else [])
+        self.cuerpo = io.BytesIO(b'' if metodo == 'HEAD' else cuerpo)
+
+    def getresponse(self):
+        return self
+
+    def getheaders(self):
+        return self.cabeceras
+
+    def getheader(self, nombre, otro=None):
+        return next((v for n, v in self.cabeceras if n.lower() == nombre.lower()), otro)
+
+    def read(self, n=-1):
+        return self.cuerpo.read(n)
+
+    def close(self):
+        pass
+
+
+class Frente:
+    # Lo que el optimizador mira de su servidor.
+    origen, maquina, sello, guion, brotli = ('127.0.0.1', 9), 'tienda.test', '', '', None
+    traer, imagen_max, tras_pintado, prerender = o.Traer(('127.0.0.1', 9), None, 'tienda.test'), 0, False, False
+
+
+def pide(ruta, brotli=None, metodo='GET'):
+    # Una petición entera por el optimizador: estado, compresión, cuerpo y largo anunciado.
+    p = o.Optimizador.__new__(o.Optimizador)
+    p.server, p.client_address = frente, ('127.0.0.1', 1)
+    p.rfile = io.BytesIO(('%s %s HTTP/1.1\r\nHost: x\r\n%s\r\n' % (metodo, ruta, 'X-Cvd-Brotli: %s\r\n' % brotli if brotli else '')).encode())
+    p.wfile = io.BytesIO()
+    de_verdad, o.http.client.HTTPConnection = o.http.client.HTTPConnection, Tienda
+    try:
+        p.handle_one_request()
+    finally:
+        o.http.client.HTTPConnection = de_verdad
+    cab, _, cuerpo = p.wfile.getvalue().partition(b'\r\n\r\n')
+    lineas = cab.decode('latin-1').split('\r\n')
+    c = dict(l.lower().split(': ', 1) for l in lineas[1:])
+    return int(lineas[0].split()[1]), c.get('content-encoding'), cuerpo, c.get('content-length')
+
+
+frente = Frente()
+with tempfile.TemporaryDirectory() as d:
+    frente.guion = os.path.join(d, 'carrito.js')
+    with open(frente.guion, 'w', encoding='utf-8') as f:
+        f.write('carro("\\1 ñ");')
+    METIDO = '<script data-cvd="carrito">carro("\\1 ñ");</script></head>'
+    # Un compresor que se puede leer: así se ve qué se ha comprimido, sin depender de que el equipo tenga la biblioteca.
+    frente.brotli = lambda datos: b'BR' + datos
+    sin = pide('/ficha')
+    if sin[1] is not None or 'carrito' in sin[2].decode('utf-8') or sin[2].decode('utf-8') != PAGINAS['/ficha'][2]:
+        fallos.append('brotli: sin pedirlo, la página ya no sale como antes (%r)' % (sin[:2],))
+    con = pide('/ficha', '1')
+    if con[1] != 'br' or con[2] != b'BR' + sin[2].replace(b'</HEAD>', METIDO.encode('utf-8')) or con[3] != str(len(con[2])):
+        fallos.append('brotli: la página pedida así no sale comprimida con el guion del carrito dentro (%r)' % (con[:2],))
+    if any('x-cvd-brotli' in r for r in recibidas):
+        fallos.append('brotli: la petición de compresión llega a PrestaShop')
+    # Lo que no se arregla sale como antes: de eso se ocupa Nginx, con gzip y con el guion.
+    for ruta, cod in (('/no-hay', None), ('/datos', None), ('/corta', None), ('/foto', None), ('/hecha', 'gzip'), ('/mudada', None)):
+        r = pide(ruta, '1')
+        if r[:3] != (PAGINAS[ruta][0], cod, PAGINAS[ruta][2].encode()):
+            fallos.append('brotli: %s no tenía que cambiar (%r)' % (ruta, r[:2]))
+    r = pide('/ficha', '1', 'HEAD')
+    if r[1] is not None or r[2] or r[3] != str(len(PAGINAS['/ficha'][2].encode('utf-8'))):
+        fallos.append('brotli: una petición HEAD ha cambiado (%r)' % (r,))
+    if pide('/ficha', '0')[1] is not None:
+        fallos.append('brotli: se comprime sin pedirlo (X-Cvd-Brotli: 0)')
+    frente.guion = ''
+    if pide('/ficha', '1')[2] != b'BR' + sin[2]:
+        fallos.append('brotli: sin carrito compartido se mete algo en la página')
+    # Cada fallo, sin comprimir y entera: el compresor hace entonces lo de siempre, guion incluido.
+    errores, sys.stderr = sys.stderr, open(os.devnull, 'w')
+    try:
+        frente.guion = os.path.join(d, 'no-hay.js')
+        if pide('/ficha', '1')[:3] != sin[:3]:
+            fallos.append('brotli: sin poder leer el guion del carrito, la página sale sin él y ya comprimida')
+        frente.guion = ''
+        for falla in (lambda datos: None, lambda datos: 1 // 0):
+            frente.brotli = falla
+            if pide('/ficha', '1')[:3] != sin[:3]:
+                fallos.append('brotli: si la compresión falla, la página no sale como antes')
+    finally:
+        sys.stderr.close()
+        sys.stderr = errores
+    frente.brotli, errores, sys.stderr = None, sys.stderr, io.StringIO()
+    r, dicho, sys.stderr = pide('/ficha', '1'), sys.stderr.getvalue(), errores
+    if r[:3] != sin[:3] or dicho:
+        fallos.append('brotli: sin la biblioteca, la página no sale como antes o llena el registro (%r)' % dicho)
+# La de verdad, si está en este equipo: lo comprimido vuelve a ser lo mismo y ocupa menos que con gzip.
+brotli = o.cargar_brotli()
+if brotli:
+    import ctypes
+    import gzip
+    datos = ('<p>España, año %d</p>' * 4000 % tuple(range(4000))).encode('utf-8') + bytes(range(256))
+    hecho = brotli(datos)
+    if not hecho or len(hecho) >= len(gzip.compress(datos, 6)):
+        fallos.append('brotli: no comprime más que gzip')
+    try:
+        abrir = ctypes.CDLL('libbrotlidec.so.1').BrotliDecoderDecompress
+        abrir.argtypes = [ctypes.c_size_t, ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_char_p]
+        n, sale = ctypes.c_size_t(len(datos) + 10), ctypes.create_string_buffer(len(datos) + 10)
+        if abrir(len(hecho), hecho, ctypes.byref(n), sale) != 1 or sale.raw[:n.value] != datos:
+            fallos.append('brotli: al abrirlo no sale lo mismo')
+    except OSError:
+        pass
 
 print('\n'.join(fallos) or 'optimizador: todas las pruebas bien')
 sys.exit(1 if fallos else 0)

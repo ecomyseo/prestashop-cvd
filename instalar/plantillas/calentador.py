@@ -8,7 +8,8 @@ PrestaShop después de un cambio de datos:
     peticiones llevan X-Cvd-Calentador y no cuentan) y lleva una puntuación por página, dispositivo y compresión que se
     va olvidando con el tiempo (vida media CVD_VIDA_MEDIA_H horas). Las CVD_CALIENTES mejores son el «grupo caliente».
   - Cuando la versión general cambia (un cambio de datos, un reinicio de Nginx), espera 2 s a que se asiente y vuelve a
-    pedir el grupo caliente en orden de puntuación, con CVD_CONEXIONES peticiones a la vez.
+    pedir el grupo caliente en orden de puntuación, con CVD_CONEXIONES peticiones a la vez. Si el borde se apaga un rato
+    y vuelve con la misma versión, sus copias siguen valiendo: sigue donde estaba.
   - Cuando una venta solo renueva un grupo de productos (/cubos del control), vuelve a pedir solo las fichas calientes
     de ese grupo.
   - Mientras sobran recursos, recorre el catálogo entero (la lista que deja cvd-urls). Empieza con una sola conexión
@@ -216,6 +217,9 @@ class Aprendizaje:
                 self.puntos[(str(uri), str(disp), str(cod))] = [float(s), float(t)]
             except (TypeError, ValueError):
                 continue
+        # El borde acaba de pasar de gzip a brotli: lo aprendido vale igual, son los mismos navegadores pidiendo lo mismo.
+        if COD == 'br' and not any(cod == 'br' for _, _, cod in self.puntos):
+            self.puntos = {(uri, disp, 'br' if cod == 'gzip' else cod): p for (uri, disp, cod), p in self.puntos.items()}
         self.ordenar()
 
 
@@ -330,6 +334,7 @@ class Calentador:
     def __init__(self):
         self.aprende = Aprendizaje()
         self.version = None
+        self.ultima = None     # la última versión que no estaba vacía
         self.cambio_desde = None
         self.cambio_ultimo = None
         self.cubos = None
@@ -344,6 +349,7 @@ class Calentador:
         self.vence = {}        # (uri, disp, cod) -> cuándo hay que volver a pedirla
         self.agenda = []       # montón de (cuándo, clave); lo que no coincide con «vence» está superado
         self.turno_vencidas = False
+        self.directas = set()  # las que la última vez fueron directas a la tienda, sin dejar copia
         self.cuenta = {'calentadas': 0, 'aciertos': 0, 'fallos': 0, 'catalogo': 0, 'recalentados': 0,
                        'por_grupo': 0, 'aprendidas': 0}
         self.ultimo_recalentado = None
@@ -451,9 +457,16 @@ class Calentador:
         heapq.heappush(self.agenda, (cuando, clave))
 
     def apuntar_caducidad(self, clave, estado, cache, ahora):
+        if cache != '-':
+            self.directas.discard(clave)
         if estado not in (200, 304):
             # Sin respuesta o con la tienda en apuros se reintenta pronto; una redirección o un 404, al caducar.
             self.agendar(clave, ahora + (REPASO if estado == 0 or estado >= 500 else TOPE))
+        elif cache == '-' and clave not in self.directas:
+            # Sin estado de caché ha ido directa a la tienda y no ha dejado copia: el borde estaba apagado al pedirla,
+            # aunque ya no lo esté al contestar. Se repite enseguida; si sale igual, es que esa página no se guarda nunca.
+            self.directas.add(clave)
+            self.agendar(clave, ahora + MARGEN)
         elif cache not in ('HIT', 'STALE', 'UPDATING'):
             self.agendar(clave, ahora + TOPE + MARGEN)
         elif self.vence.get(clave, 0) <= ahora:
@@ -499,12 +512,19 @@ class Calentador:
             return
         v = estado.get('version') or ''
         if v and v != self.version:
-            if self.version is not None:
-                if self.cambio_desde is None:
-                    self.cambio_desde = ahora
-                self.cambio_ultimo = ahora
-            self.version = v
-            self.cubos = None
+            # La misma de antes de un apagón corto no ha tirado ninguna copia (la versión lleva dentro la marca de cada
+            # arranque de Nginx). 22/12/2026, una tienda en un servidor pequeño: 460 apagones de unos segundos al día y
+            # 1.000 páginas pedidas otra vez en cada uno; esa carga traía el apagón siguiente.
+            if v != self.ultima:
+                if self.version is not None:
+                    if self.cambio_desde is None:
+                        self.cambio_desde = ahora
+                    self.cambio_ultimo = ahora
+                if self.version == '':
+                    self.cola.clear()
+                    self.cola_cubos.clear()
+                self.cubos = None
+            self.version = self.ultima = v
         elif not v:
             self.version = ''
         if CUBOS <= 0 or not v:
@@ -611,8 +631,6 @@ class Calentador:
                 self.ultimo_recalentado = time.strftime('%Y-%m-%d %H:%M:%S')
                 registro('versión %s: recalentando %d páginas' % (self.version, len(self.cola)))
             if not self.version:
-                self.cola.clear()
-                self.cola_cubos.clear()
                 parar.wait(0.5)
                 continue
             if self.cola_cubos or self.cola:

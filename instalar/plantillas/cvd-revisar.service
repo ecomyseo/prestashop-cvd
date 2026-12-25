@@ -1,0 +1,12 @@
+[Unit]
+Description=Revisión de cvd «@N@»: que PHP cargue la marca y que las páginas salgan de la copia
+Documentation=file://@DOC@
+After=nginx.service mariadb.service mysql.service
+
+[Service]
+# Como root: si un panel ha rehecho el pool de PHP-FPM y se ha llevado la marca, la vuelve a poner, recarga PHP-FPM y
+# comprueba. Con todo bien solo pide una vez la portada.
+Type=oneshot
+ExecStart=/bin/bash @INSTALADOR@/optimizar.sh revisar cvd --nombre=@N@
+Nice=10
+TimeoutStartSec=10min

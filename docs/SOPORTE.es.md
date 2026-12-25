@@ -52,6 +52,7 @@ En cPanel, el cambio del servidor público es el fichero que se añadió en
 |---|---|---|
 | `cvd-vigilante-tienda.service` | Lee la versión de los datos y se la da a Nginx | La caché se apaga; la tienda sigue |
 | `cvd-disparadores-tienda.path` | Repone los disparadores cuando aparece una tabla nueva | La reparación hay que lanzarla a mano |
+| `cvd-revisar-tienda.timer` | Cada 5 minutos: que PHP siga cargando la marca (si un panel la quita, la repone) y que las páginas salgan de la copia | Tras actualizarse el panel, las fichas dejan de guardarse sin avisar |
 | `cvd-optimizador-tienda.service` | Optimiza cada página antes de guardarla | Las páginas salen sin optimizar |
 | `cvd-webp-tienda.service` | Convierte imágenes a WebP | Las imágenes salen en su formato original |
 | `cvd-calentador-tienda.service` | Mantiene guardadas las páginas más visitadas | Más visitas esperan a PrestaShop |
@@ -92,6 +93,8 @@ tabla vigilada de la tienda. En los ficheros de PrestaShop no se modifica nada.
 | **502 solo al entrar en la cuenta** (`upstream sent too big header`) | Faltan las líneas `proxy_buffer_size` y `proxy_buffers` en el servidor público (están en el README) |
 | **Un cambio no se ve** | Esperar 3 minutos (copia anterior, `--respaldo`). Si era un fichero de plantilla editado a mano, vaciar la caché de PrestaShop. Si sigue, apagar la caché (punto 2) y comparar |
 | **La caché no guarda nada** | Con la orden de abajo: `X-Ps-Borde: directa` = esa petición no se puede guardar; `MISS` siempre = la tienda no contesta 200 (suele faltar `X-Forwarded-Proto`); sin `X-Cvd` = mirar el registro del vigilante |
+| **Las fichas van lentas y la portada no** (tras actualizarse el panel o cambiar de PHP) | El panel ha quitado la marca del pool de PHP-FPM. Se repone sola en 5 minutos; a mano: `bash /opt/optimizar/instalar/optimizar.sh revisar cvd --nombre=tienda`. Si la unidad queda en fallo, el motivo está en `journalctl -u cvd-revisar-tienda` |
+| **Páginas lentas a ratos, que al repetir van bien** | `journalctl -u cvd-vigilante-tienda \| grep 'sin latido'`: cada línea es un rato en que el vigilante no pudo avisar a Nginx y las visitas fueron directas a PrestaShop. La máquina o MariaDB van muy cargadas; `autocomprobación en … ms`, en ese mismo registro, dice cuánto le cuesta la suya |
 | **Se apagó al instalar un módulo** | Es lo previsto y se repara sola. A mano: `bash /opt/optimizar/instalar/optimizar.sh reparar cvd --nombre=tienda` |
 | **Apagada con la tienda en mantenimiento** | Es lo previsto. Se enciende sola al abrir la tienda |
 | **El carrito de la cabecera sale vacío** | La plantilla no admite el carrito compartido: reinstalar con `--carrito-compartido=no` |

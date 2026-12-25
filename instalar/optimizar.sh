@@ -10,6 +10,8 @@
 #   optimizar.sh estado                   qué hay puesto
 #   optimizar.sh reparar   cvd --nombre=N rehace los disparadores de cvd si el vigilante dice que falta alguno (lo lanza
 #                                         solo, como root, cvd-disparadores-N.service al recibir el aviso del vigilante)
+#   optimizar.sh revisar   cvd --nombre=N mira que PHP siga cargando la marca de cvd y la repone si un panel la ha
+#                                         quitado (lo lanza solo, como root, cvd-revisar-N.timer cada 5 minutos)
 #
 # Piezas: red  ajustes  zlib-ng  php-compilado  cvd  h3    (optimizar.sh --ayuda para todas las opciones)
 set -u -o pipefail
@@ -39,6 +41,9 @@ Acciones
   reparar cvd          rehace los disparadores de una instalación de cvd si su vigilante dice que falta alguno (un
                        módulo que crea tablas o columnas). No hace falta lanzarlo: lo hace solo, como root, el servicio
                        cvd-disparadores-NOMBRE en cuanto el vigilante lo pide. Con --nombre=NOMBRE
+  revisar cvd          mira que PHP siga cargando la marca de una instalación de cvd, y la repone si un panel ha
+                       rehecho el pool de PHP-FPM y se la ha llevado; avisa si casi ninguna página sale de la copia.
+                       No hace falta lanzarlo: lo hace solo cvd-revisar-NOMBRE cada 5 minutos. Con --nombre=NOMBRE
 
 Piezas (se instalan en este orden y se quitan al revés)
   red             ventana TCP inicial de 48 paquetes: la página comprimida llega en una ida y vuelta, no en dos o
@@ -63,7 +68,7 @@ Comunes
                                por el socket)
 
 red
-  --ventana=48                 paquetes de la ventana inicial (10-100; Linux trae 10). Más de 64 no está medido
+  --ventana=48                 paquetes de la ventana inicial (10-100; Linux trae 10). Con más de 48 no mejora
 
 ajustes
   --opcache-fijo               OPcache no mira si cambian los ficheros (más rápido; cada cambio de código obliga a
@@ -126,14 +131,15 @@ cvd
                                le repinta la cabecera (auto, por defecto: sí si hay marca y nginx trae el módulo sub)
   --excluir=tabla1,tabla2      tablas (sin el prefijo) que un módulo escribe con cada visita y no renuevan la caché
   --ignorar-columnas=tabla.columna,…  columnas (tabla sin el prefijo) que suben con cada visita, como un contador de lecturas
-  --campanas=compartidas|directas  visitas con gclid, fbclid o utm_: por defecto salen de la copia, salvo que algún
-                               PHP de la tienda lea esas etiquetas
+  --campanas=compartidas|directas  visitas de anuncios (gclid, fbclid, utm_…): por defecto salen de la copia, salvo que
+                               las lea un PHP de la tienda (núcleo, override, cualquier tema o módulo activo)
   --config-ignorar='REGEXP'    nombres de configuración que se reescriben solos (marcas de tiempo, candados, tokens)
   --cubos=auto|si|no           cada venta renueva solo las fichas de su grupo (auto: si la dirección lleva el número)
   --marca=origen|pool|no       dónde va la marca de visitantes anónimos (pool: en PHP-FPM, para un origen Apache)
   --geo=auto|no                con la geolocalización activada: caché para las IP del país por defecto, o ninguna
   --pais-navegador=directo|compartido
-                               con «detectar el país», la visita cuyo navegador pide otro país activo
+                               con «detectar el país», la visita cuyo navegador pide otro país activo: a PrestaShop,
+                               o la copia común con los precios del país de la tienda
   --sin-idioma=directo|compartido
                                con varios idiomas, las direcciones sin idioma (la raíz incluida)
   --webp=127.0.0.1:8097|no     fotos JPG y PNG en WebP para los navegadores que lo piden (necesita python3-pil)
@@ -297,7 +303,14 @@ reparar)
     fi
     cvd_reparar
     ;;
+revisar)
+    requiere_root
+    if [ "${PEDIDAS[*]}" != cvd ]; then
+        fallo "solo se revisa cvd: optimizar.sh revisar cvd --nombre=NOMBRE"
+    fi
+    cvd_revisar
+    ;;
 *)
-    fallo "acción desconocida: $ACCION (comprobar, plan, instalar, quitar, estado, reparar)"
+    fallo "acción desconocida: $ACCION (comprobar, plan, instalar, quitar, estado, reparar, revisar)"
     ;;
 esac

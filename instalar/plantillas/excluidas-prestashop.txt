@@ -14,6 +14,9 @@ module_history
 product_sale
 # Registros del módulo de analítica y consentimiento (datalayertagmanager): una fila por visitante, pedido o carrito.
 datalayer_consent datalayer_orders datalayer_carts datalayer_gads_log
+# Y la marca de cada página vista que ya se ha mandado a Meta: una fila por visita (22/12/2026, una tienda real: cada
+# visita tiraba la caché de todas las páginas).
+datalayer_meta_view
 # Colas y registros internos: sincronización de PrestaShop con su nube (ps_eventbus), envíos de GLS y pagos de Redsys.
 eventbus_incremental_sync eventbus_live_sync eventbus_type_sync eventbus_job eventbus_deleted_objects
 gls_envios gls_envios_backup gls_parcels gls_shopreturn redsys_transaction
@@ -36,7 +39,8 @@ ecom_passkey_session
 # 07/12/2026. Fuera a propósito, porque pintan páginas: stock y reservas, precios (omnibus), contadores de prueba social,
 # preguntas y reseñas, índices de búsqueda y ecom_aifec/omnimind con contenido generado.
 customization customized_data aeatnif_cache aeatnif_consulta aeatnif_pedido an_productfields_cart
-an_productfields_cart_values eay_batch eay_issue eay_job eay_log eay_order eay_sent eay_store ecom_addimagesftp_log
+an_productfields_cart_values eay_batch eay_exchange eay_issue eay_job eay_log eay_mapping eay_order
+eay_product_category eay_sent eay_store ecom_addimagesftp_log
 ecom_autobarcode_log ecom_bulkdata_job ecom_bulkdata_log ecom_deleteshop_job ecom_productmonitor_log ecom_aifec_busqueda
 ecom_aifec_carrito ecom_aifec_lectura ecom_aifec_limite ecom_aifec_pendiente ecom_aifec_peticion
 ecom_aifec_ucp_idempotency ecom_aifec_ucp_log ecom_aifec_ucp_oauth_token ecom_aifec_ucp_session ecom_aifec_ucp_webhook
@@ -63,7 +67,7 @@ omnimind_queue ecompf_plan ecompf_recordatorio ecom_payredsys_links ecom_payreds
 ecom_payredsys_transactions ecom_passkeytotp_tokens ecom_eudi_audit ecom_eudi_presentations ecom_eudi_sessions
 employee_try customer_totp_recovery employee_totp pedidoborrador_borrador ecom_quotes ecom_quotes_product
 ecom_recargo_customer ecomrv_day ecomrv_issue ecomrv_meter redirect404_log ecom_redis_perf ecom_redis_stats
-ecom_rrssfeed_event ecom_repair_attachment ecom_repair_log ecom_repair_request ecom_repair_request_detail
+ecom_rrssfeed_event ecom_rrssfeed_fp ecom_repair_attachment ecom_repair_log ecom_repair_request ecom_repair_request_detail
 ecom_repair_wa_sent ecom_repair_part_import_log resenasfoto_peticion ecom_search_query ecom_search_query_vector
 ecom_secureps_event ecom_secureps_ip ecom_secureps_session ecom_seguimientoenvio_cache ecom_seguimientoenvio_consulta
 ecom_seguimientoenvio_peticion ecomseoconnect_404 ecomseoconnect_history ecomseoconnect_indexnow ecomseoconnect_nonce ecomseoconnect_queue

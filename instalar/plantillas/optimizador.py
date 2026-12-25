@@ -23,6 +23,9 @@ falla, la página sale tal cual la dio PrestaShop:
      y load (también window.onload) esperan; después se llaman en su orden, como antes: así $(function…) de jQuery
      sigue corriendo cuando ya están todos. Si alguno es de otro sitio o usa document.write, no se aplaza nada.
 
+Si el compresor pide brotli (X-Cvd-Brotli: 1, cuando Nginx no tiene ese módulo), la página arreglada sale ya comprimida con
+la biblioteca del sistema (libbrotlienc, la que usan curl y Apache). Sin ella, y todo lo demás, sale como siempre.
+
 Si la página trae una política de seguridad de contenidos (CSP), sale tal cual: lo que va dentro no la cumpliría.
 El contenido del JavaScript no se cambia. No escribe nada en disco.
 
@@ -32,6 +35,8 @@ Entorno: CVD_ORIGEN=host:puerto  CVD_HOST=dominio  CVD_ESCUCHA=127.0.0.1:8098
          CVD_OPT_PROCESOS=auto  (procesos que arreglan páginas: auto = la mitad de los núcleos, hasta 8 y lo que cabe
                                  en la memoria libre; un número; 1 = un solo proceso como antes)
          CVD_OPT_TRAS_PINTADO=1 (0 = el JavaScript y la hoja completa, como antes del punto 5)
+         CVD_OPT_GUION=         (con --carrito-compartido=si, el fichero del guion del carrito: en la página que sale en
+                                 brotli lo mete este programa, porque el compresor ya no puede)
          CVD_OPT_CARGA=0        (1 = activar las mejoras de carga solo tras validarlas en esta tienda)
          CVD_OPT_PRERENDER=0    (1 = con --precarga=prerender: la GUARDIA no deja cargar los guiones de otros sitios,
                                  la analítica y los píxeles, ni mandar balizas hasta que el visitante entra en la página)
@@ -1634,6 +1639,38 @@ class Pagina:
         # Lo último: lo de antes reconoce los ficheros por su dirección sin parámetros.
         return self.sellar(self.anticipar(self.guardia(self.reservar(html))))
 
+# ------------------------------------------------------------------------------------------------ brotli
+# Nivel 7: tarda lo que gzip 6 y deja la página entre un 17 y un 32 % más pequeña; el 9 gana un 1 % más con el doble de CPU
+# y cuatro veces más memoria (medido en tres tiendas, 22/12/2026).
+BROTLI_NIVEL = 7
+BROTLI_VENTANA = 22
+BROTLI_DESDE = 256  # bytes: por debajo no compensa
+CABEZA = re.compile(rb'</head>', re.I)
+
+
+def cargar_brotli():
+    """La función que comprime con la biblioteca de brotli del sistema, o None si no está."""
+    import ctypes
+    try:
+        biblioteca = ctypes.CDLL('libbrotlienc.so.1')
+        comprime, tope = biblioteca.BrotliEncoderCompress, biblioteca.BrotliEncoderMaxCompressedSize
+    except (OSError, AttributeError):
+        return None
+    comprime.restype, tope.restype, tope.argtypes = ctypes.c_int, ctypes.c_size_t, [ctypes.c_size_t]
+    comprime.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_size_t, ctypes.c_char_p,
+                         ctypes.POINTER(ctypes.c_size_t), ctypes.c_char_p]
+
+    def brotli(datos):
+        largo = ctypes.c_size_t(tope(len(datos)))
+        salida = ctypes.create_string_buffer(largo.value)
+        # El 1 es el modo «texto».
+        if not comprime(BROTLI_NIVEL, BROTLI_VENTANA, 1, len(datos), datos, ctypes.byref(largo), salida):
+            return None
+        return ctypes.string_at(salida, largo.value)
+
+    return brotli
+
+
 # ------------------------------------------------------------------------------------------------ el servidor
 
 
@@ -1715,7 +1752,8 @@ class Optimizador(BaseHTTPRequestHandler):
     def atender(self):
         # La conexión con Nginx se reutiliza: lo de la petición anterior no puede pasar a esta.
         self.hechos, self._enviado = None, False
-        cabeceras = {n: v for n, v in self.headers.items() if n.lower() not in SALTOS and n.lower() != 'accept-encoding'}
+        cabeceras = {n: v for n, v in self.headers.items()
+                     if n.lower() not in SALTOS and n.lower() not in ('accept-encoding', 'x-cvd-brotli')}
         cabeceras['Accept-Encoding'] = 'identity'
         sello = self.headers.get('X-Cvd-Ficheros') or ''
         self.sello = sello if re.fullmatch(r'[0-9a-f]{8,32}', sello) else ''
@@ -1775,10 +1813,31 @@ class Optimizador(BaseHTTPRequestHandler):
                 self.send_header(nombre, valor)
         self._enviado = True
 
+    def comprimir(self, datos):
+        """La página en brotli si el compresor la pide así. None: sale sin comprimir y él hace lo de siempre.
+
+        El guion del carrito lo mete el compresor en la página que le llega sin comprimir; en una comprimida no puede, así
+        que se mete antes, en el mismo sitio (el primer </head>) y con el mismo texto que «guion» de cvd.js."""
+        if self.server.brotli is None or self.headers.get('X-Cvd-Brotli') != '1' or len(datos) < BROTLI_DESDE:
+            return None
+        try:
+            if self.server.guion:
+                with open(self.server.guion, 'rb') as f:
+                    guion = b'<script data-cvd="carrito">' + f.read() + b'</script></head>'
+                datos = CABEZA.sub(lambda m: guion, datos, count=1)
+            return self.server.brotli(datos)
+        except Exception as e:  # Cualquier fallo: sin comprimir.
+            print('%s: brotli: %r' % (self.path, e), file=sys.stderr, flush=True)
+            return None
+
     def responder(self, r, datos):
+        comprimidos = self.comprimir(datos)
         self._cabeceras(r)
         if self.hechos:
             self.send_header('X-Cvd-Optimizada', self.hechos)
+        if comprimidos is not None:
+            self.send_header('Content-Encoding', 'br')
+            datos = comprimidos
         self.send_header('Content-Length', str(len(datos)))
         self.end_headers()
         self.wfile.write(datos)
@@ -1839,6 +1898,7 @@ def main():
     servidor = Servidor(direccion(os.environ.get('CVD_ESCUCHA', '127.0.0.1:8098')), Optimizador)
     servidor.origen, servidor.maquina, servidor.traer, servidor.imagen_max = traer.origen, maquina, traer, imagen_max
     servidor.tras_pintado, servidor.prerender = tras_pintado, prerender
+    servidor.brotli, servidor.guion = cargar_brotli(), os.environ.get('CVD_OPT_GUION', '')
     servidor.sello = ''
     procesos = procesos_a_usar(os.environ.get('CVD_OPT_PROCESOS', 'auto'))
     if procesos > 1:

@@ -216,6 +216,22 @@ else
     no "cvd: auto_prepend_file mal leído: $r"
 fi
 
+# El instalador reconoce la marca de un visitante nuevo, con el país ya decidido («p») o sin decidir, y ninguna otra.
+prueba_marcado() (
+    m=0123456789abcdef
+    for c in "cvd_p=${m}d" "cvd_p=${m}dp" "PrestaShop-0a=x; cvd_p=${m}dp; otra=1"; do
+        cvd_marcado "$c" || { echo "no reconoce «$c»"; exit 1; }
+    done
+    for c in '' cvd_p=1 "cvd_p=${m}o" "cvd_p=${m}op" "cvd_p=${m}dc" "cvd_p=${m}dpc" "cvd_p=${m}dx" "xcvd_p=${m}d" "cvd_p=${m#0}d"; do
+        if cvd_marcado "$c"; then echo "da por buena «$c»"; exit 1; fi
+    done
+)
+if r=$(prueba_marcado 2>&1); then
+    si "cvd: el instalador reconoce la marca de un visitante nuevo"
+else
+    no "cvd: marca de un visitante nuevo: $r"
+fi
+
 # 9. Los PHP que instala cvd se pueden cargar en PHP 7.4 en adelante, y la marca decide bien quién comparte copia.
 PHP_PRUEBA=$(command -v php 2>/dev/null || true)
 if [ -z "$PHP_PRUEBA" ] && [ -x /c/php/php ]; then PHP_PRUEBA=/c/php/php; fi
@@ -317,6 +333,10 @@ prueba_reparar() (
         echo x >> "$T/bd"
         [ ! -e "$T/bd-falla" ]
     }
+    cvd_listas_al_dia() {
+        printf '%s|%s|%s|%s|%s\n' "$CVD_N" "$CVD_C" "$CVD_BD" "$CVD_P" "$CVD_NCUBOS" > "$T/al-dia"
+        [ ! -e "$T/al-dia-falla" ]
+    }
     systemd-run() {
         local n
         n=$(($(cat "$T/llamadas" 2>/dev/null | wc -l) + 1))
@@ -354,7 +374,14 @@ prueba_reparar() (
     estado_poner cvd-prueba ESQ tienda
     estado_poner cvd-prueba P ps_
     if [ -s "$T/llamadas" ]; then echo "sin instalar ha preguntado al vigilante"; exit 1; fi
-    caso '0' 0 0                     # todo vigilado: no se toca MariaDB
+    caso '0' 0 0                     # todo vigilado: no se rehace nada
+    [ "$(cat "$T/al-dia" 2>/dev/null)" = 'prueba|cvd_prueba|tienda|ps_|64' ] ||
+        { echo "«reparar» no pone al día las listas de la tienda instalada: $(cat "$T/al-dia" 2>/dev/null)"; exit 1; }
+    touch "$T/al-dia-falla"
+    caso '0' 0 1                     # las listas fallan: se dice, y la reparación no acaba en verde
+    grep -F 'no se han podido poner al día las listas' "$T/salida" >/dev/null || { echo "no dice que las listas han fallado"; exit 1; }
+    caso '1 0' 1 1                   # …pero lo que falta se rehace igual
+    rm -f "$T/al-dia-falla"
     caso '1 0' 1 0                   # falta una tabla: se rehace y el vigilante ya la ve
     grep -F 'disparadores rehechos' "$T/salida" >/dev/null || { echo "no dice que los ha rehecho"; exit 1; }
     caso '1 1 1' 3 1                 # no hay manera: tres intentos y lo dice
@@ -391,6 +418,34 @@ prueba_reparar() (
         exit 1
     fi
     if grep -F 'repite «optimizar.sh instalar cvd»' "$T/salida" >/dev/null; then echo "pide reinstalar sin motivo"; exit 1; fi
+    # Con una sola tienda no hay filtro que recordar; en un multitienda, todo lo que se rehace es de la que se instaló.
+    con_tienda() {
+        apunta() { echo "$1|$CVD_SHOP|$CVD_F_TIENDA" >> "$T/tiendas"; }
+        cvd_listas_renovar() { apunta cvd_listas_renovar; }
+        cvd_geo_renovar() { apunta cvd_geo_renovar; }
+        cvd_listas_al_dia() { apunta cvd_listas_al_dia; }
+        cvd_bd() { apunta cvd_bd; echo x >> "$T/bd"; }
+    }
+    # Cada caso, en su propio proceso: se suelta antes el cerrojo de la última reparación, o la espera no acabaría.
+    exec 9>&-
+    ( con_tienda
+      CVD_SHOP=7 CVD_F_TIENDA=vieja
+      caso '1 0' 1 0
+      [ "$(sort -u "$T/tiendas" | tr '\n' ' ')" = 'cvd_bd|| cvd_listas_al_dia|| cvd_listas_renovar|| ' ] ||
+          { echo "con una sola tienda, la reparación filtra por tienda: $(head -c 400 "$T/tiendas")"; exit 1; } ) || exit 1
+    filtro='AND (id_shop = 3 OR (id_shop IS NULL AND (id_shop_group IS NULL OR id_shop_group = 1)))'
+    cp "$T/env" "$T/env.una"
+    printf 'CVD_N="prueba"\nCVD_CUBOS="64"\nCVD_APAGADA_SI="SELECT x WHERE name=1 %s ORDER BY id_shop"\n' "$filtro" > "$T/env"
+    ( con_tienda
+      rm -f "$T/tiendas"
+      estado_poner cvd-prueba GEO 1
+      caso '1 0' 1 0
+      estado_poner cvd-prueba GEO 0
+      [ "$(sort -u "$T/tiendas" | sed 's/|.*//' | tr '\n' ' ')" = 'cvd_bd cvd_geo_renovar cvd_listas_al_dia cvd_listas_renovar ' ] &&
+          [ "$(sed 's/^[^|]*//' "$T/tiendas" | sort -u)" = "|3|$filtro" ] ||
+          { echo "en un multitienda, la reparación no recuerda de qué tienda es: $(head -c 600 "$T/tiendas")"; exit 1; } ) || exit 1
+    rm -f "$T/geo"
+    mv "$T/env.una" "$T/env"
     touch "$T/listas-falla"
     caso '0' 0 1                     # las listas fallan: la reparación no dice que ha ido bien
     rm -f "$T/listas-falla" "$T/geo"
@@ -589,12 +644,13 @@ prueba_optimizador() (
         { echo "sin optimizador no se pide al origen con la clave de antes: «$CVD_PAGINAS» «$CVD_OPT_CLAVE»"; exit 1; }
     SUST=([N]=prueba [DOC]=/opt/x/LEEME.md [PROGRAMA]=/opt/optimizar/cvd/optimizador.py [PYTHON]=/usr/bin/python3
         [ORIGEN]=127.0.0.9:7092 [BORDE]=127.0.0.9:7093 [HOST]=tienda.test [OPTIMIZADOR]=127.0.0.9:7098 [OPT_IMAGEN]=777
-        [OPT_TRAS]=0 [OPT_PRERENDER]=1 [OPT_PROCESOS]=3 [OPT_MEMORIA]=2G)
+        [OPT_TRAS]=0 [OPT_PRERENDER]=1 [OPT_PROCESOS]=3 [OPT_MEMORIA]=2G [OPT_GUION]=/opt/optimizar/cvd/carrito-prueba.js)
     BLOQUE=([CLAVE_ENV]='EnvironmentFile=/etc/optimizar/cvd-prueba.clave')
     rellenar "$PLANTILLAS/cvd-optimizador.service" "$T/u" || { echo "la unidad no se rellena"; exit 1; }
     for l in 'Environment=CVD_ESCUCHA=127.0.0.9:7098' 'Environment=CVD_ORIGEN=127.0.0.9:7092' \
         'Environment=CVD_BORDE=127.0.0.9:7093' 'Environment=CVD_HOST=tienda.test' 'Environment=CVD_OPT_IMAGEN=777' \
         'Environment=CVD_OPT_TRAS_PINTADO=0' 'Environment=CVD_OPT_PRERENDER=1' \
+        'Environment=CVD_OPT_GUION=/opt/optimizar/cvd/carrito-prueba.js' \
         'ExecStart=/usr/bin/python3 -I /opt/optimizar/cvd/optimizador.py'; do
         grep -xF "$l" "$T/u" >/dev/null || { echo "a la unidad le falta «$l»"; exit 1; }
     done
@@ -603,6 +659,74 @@ if r=$(prueba_optimizador 2>&1); then
     si "optimizador: origen de reserva, clave que cambia con su versión y su tope, y unidad bien rellenada"
 else
     no "optimizador: $r"
+fi
+
+# 11b. Brotli sin el módulo de Nginx (22/12/2026): quién comprime las páginas y quién los ficheros, según CVD_BR. Si el borde
+# pidiera brotli para un fichero a un Nginx que no lo tiene, el fichero saldría sin comprimir.
+prueba_brotli() (
+    mal() { echo "$*"; head -c 600 "$T/salida" 2>/dev/null; exit 1; }
+    T=$(mktemp -d)
+    trap 'rm -rf "$T"' EXIT
+    n=prueba js=$T/cvd.js conf=$T/cvd.conf log=$T/aprende.log rutas='' webp_up='' webp_mapa='' regla='' cab='' limpia=''
+    CVD_NCUBOS=64 CVD_IDIOMAS='es|en' CVD_OPT=/opt/optimizar/cvd CVD_ORIGEN=127.0.0.1:8081 CVD_BORDE=127.0.0.1:8082
+    CVD_CONTROL=127.0.0.1:8083 CVD_COMPRESOR=127.0.0.1:8084 CVD_COMPRESOR_HTML=127.0.0.1:8085 CVD_DIRECTO=127.0.0.1:8086
+    CVD_CACHE=/var/cache/nginx/cvd-prueba CVD_TAMANO=1g CVD_ARGS='' CVD_CUERPO=1m CVD_HOST=tienda.test CVD_TOPE=1m
+    CVD_OPT_CLAVE=00000000 CVD_OPT_TXT='' CVD_PAGINAS='' CVD_GEO=0
+    # Lo mismo que hace cvd_instalar con CVD_BR, leído de él.
+    trozo=$(awk '/^        cod_br=/ { print antes; d = 1 } d { print } d && $0 == "    fi" && ++f == 2 { exit } { antes = $0 }' "$AQUI/piezas/cvd.sh")
+    [[ "$trozo" == *brotli_types* ]] || mal "brotli: no encuentro en cvd_instalar cómo se eligen los compresores"
+    mapa() { awk -v m="\$cvd_prueba_$1 {" 'index($0, m) { d = 1 } d { print } d && /^}/ { exit }' "$T/cvd.conf"; }
+    for CVD_BR in 0 1 3; do
+        cod_br='' cod_br_f='' br_f='' br_p='' tipos=''
+        eval "$trozo"
+        ( cvd_pintar_borde ) > "$T/salida" 2>&1 || mal "brotli: el borde no se rellena (CVD_BR=$CVD_BR)"
+        case "$CVD_BR" in
+        0) paginas=0 ficheros=0 pide='""' nginx=0 ;;
+        1) paginas=1 ficheros=1 pide='""' nginx=2 ;;
+        3) paginas=1 ficheros=0 pide='"1"' nginx=0 ;;
+        esac
+        [ "$(mapa cod | grep -c ' br;$')" = "$paginas" ] || mal "brotli: CVD_BR=$CVD_BR, páginas: $(mapa cod)"
+        [ "$(mapa codf | grep -c ' br;$')" = "$ficheros" ] || mal "brotli: CVD_BR=$CVD_BR, ficheros: $(mapa codf)"
+        mapa br | grep -xF "    br $pide;" > /dev/null || mal "brotli: CVD_BR=$CVD_BR, al optimizador: $(mapa br)"
+        [ "$(grep -c '^    brotli on;' "$T/cvd.conf")" = "$nginx" ] || mal "brotli: CVD_BR=$CVD_BR, Nginx no comprime lo que le toca"
+        for m in cod codf; do mapa "$m" | grep -xF '    "~*gzip" gzip;' > /dev/null || mal "brotli: sin gzip en $m"; done
+        # Si comprime el optimizador y no contesta, la página que da el origen la comprime Nginx con gzip: hay que admitírselo.
+        [ "$(mapa codp | tr -s ' \n' ' ')" = 'map $cvd_prueba_br $cvd_prueba_codp { default $cvd_prueba_cod; 1 "br, gzip"; } ' ] ||
+            mal "brotli: lo que se pide al compresor de páginas: $(mapa codp)"
+    done
+    # Quien rechaza brotli (q=0) no lo recibe; quien lo admite, con la prioridad que sea, sí.
+    r=$(php -r '$e = "#" . $argv[1] . "#i";
+        foreach (["gzip, deflate, br, zstd", "br", "br, gzip", "gzip,BR", "gzip, br;q=0.5", "br;q=1.0, gzip;q=0.8"] as $a) { preg_match($e, $a) or exit("sin brotli: $a"); }
+        foreach (["", "gzip", "gzip, deflate", "gzip, br;q=0", "br ; q=0.0, gzip", "br;q=0", "x-br", "brotli"] as $a) { preg_match($e, $a) and exit("con brotli: $a"); }
+        echo "bien";' "$(mapa cod | sed -n 's/^ *"~\*\(.*\)" br;$/\1/p')" 2>&1)
+    [ "$r" = bien ] || mal "brotli: el borde se equivoca con quien pide «$r»"
+    # La cabecera se pone siempre, aunque sea vacía: la que mande un visitante no decide nada.
+    [ "$(grep -cxF '        proxy_set_header X-Cvd-Brotli $cvd_prueba_br;' "$T/cvd.conf")" = 1 ] || mal "brotli: el compresor no le dice nada al optimizador"
+    grep -F '|f2|$cvd_prueba_fich|$cvd_prueba_codf$cvd_prueba_fv"' "$T/cvd.conf" > /dev/null &&
+        [ "$(grep -cxF '        proxy_set_header Accept-Encoding $cvd_prueba_codf;' "$T/cvd.conf")" = 1 ] &&
+        [ "$(grep -cxF '        proxy_set_header Accept-Encoding $cvd_prueba_codp;' "$T/cvd.conf")" = 1 ] ||
+        mal "brotli: páginas y ficheros no piden cada uno su compresión"
+    # El guion del carrito, al optimizador solo si el carrito se comparte (si no, tampoco lo mete Nginx).
+    trozo=$(grep -F '[OPT_GUION]=' "$AQUI/piezas/cvd.sh")
+    for CVD_CARRITO in si no; do
+        eval "SUST=($trozo"
+        [ "$CVD_CARRITO:${SUST[OPT_GUION]}" = si:/opt/optimizar/cvd/carrito-prueba.js ] || [ "$CVD_CARRITO:${SUST[OPT_GUION]}" = no: ] ||
+            mal "brotli: con --carrito-compartido=$CVD_CARRITO el optimizador recibe «${SUST[OPT_GUION]}»"
+    done
+    # El optimizador solo cuenta si la biblioteca está.
+    printf '#!/bin/sh\nexit 0\n' > "$T/si"; printf '#!/bin/sh\nexit 1\n' > "$T/no"; chmod +x "$T/si" "$T/no"
+    CVD_OPTIMIZADOR=127.0.0.1:8098
+    CVD_PYTHON_OPT=$T/si; cvd_brotli_optimizador || mal "brotli: con la biblioteca, el optimizador no comprime"
+    CVD_PYTHON_OPT=$T/no; if cvd_brotli_optimizador; then mal "brotli: sin la biblioteca, el optimizador dice que comprime"; fi
+    CVD_OPTIMIZADOR=no CVD_PYTHON_OPT=$T/si; if cvd_brotli_optimizador; then mal "brotli: sin optimizador no hay quien comprima"; fi
+    trozo=$(awk '/^cvd_comprobar\(\)/ { d = 1 } d { print } d && /^}/ { exit }' "$AQUI/piezas/cvd.sh")
+    [[ "$trozo" == *'CVD_BR=0'*'CVD_OPTIMIZADOR=$(op optimizador'*'cvd_brotli_optimizador'*'CVD_BR=3'* ]] ||
+        mal "brotli: cvd_comprobar no mira el optimizador después de saber si lo hay"
+)
+if r=$(prueba_brotli 2>&1); then
+    si "brotli: sin el módulo de Nginx, las páginas las comprime el optimizador y los ficheros siguen en gzip"
+else
+    no "$r"
 fi
 
 # 10. La ventana inicial (pieza red) se pone en las rutas por defecto sin repetir la que ya tuvieran, deja como están las
@@ -649,12 +773,89 @@ if r=$(prueba_red 2>&1); then
 else
     no "red: $r"
 fi
+# 10b. La red rehace las rutas sin la ventana y nadie avisa (10/12/2026: una actualización de systemd reinició networkd y
+#      dos servidores se quedaron sin ella; el servicio seguía «activo»). «vigilar» la repone solo donde falta, no hace
+#      nada con el servicio parado, y con la ruta repetida que deja el DHCP cuenta la primera, que es la que se usa.
+prueba_red_vigilar() (
+    T=$(mktemp -d)
+    trap 'rm -rf "$T"' EXIT
+    SUST=([VENTANA]=48 [RECEPCION]=32)
+    BLOQUE=()
+    rellenar "$PLANTILLAS/optimizar-ventana-inicial.sh" "$T/ventana" || { echo "la plantilla no se rellena"; exit 1; }
+    mkdir "$T/bin"
+    printf '#!/bin/sh\ncase "$*" in\n*" show "*) cat "$RUTAS$1" ;;\n*) echo "$*" >> "$PEDIDO" ;;\nesac\n' > "$T/bin/ip"
+    printf '#!/bin/sh\n[ "$*" = "is-active --quiet optimizar-ventana-inicial" ] && [ ! -e "$RUTAS-parado" ]\n' > "$T/bin/systemctl"
+    chmod 755 "$T/bin/ip" "$T/bin/systemctl"
+    export RUTAS=$T/r PEDIDO=$T/pedido
+    seis='default via fe80::1 dev eth0 proto static metric 1024 onlink initcwnd 48 initrwnd 32 pref medium'
+    vigilar() { # cómo está la ruta IPv4: deja en $T/pedido lo que se cambia
+        : > "$T/pedido"
+        printf '%s\n' "$@" > "$T/r-4"
+        printf '%s \n' "$seis" > "$T/r-6"
+        PATH=$T/bin:$PATH sh "$T/ventana" vigilar > "$T/salida" 2>&1 || { echo "vigilar falla: $(cat "$T/salida")"; exit 1; }
+    }
+    vigilar 'default via 192.0.2.1 dev eth0 proto static initcwnd 48 initrwnd 32 '
+    [ ! -s "$T/pedido" ] && [ ! -s "$T/salida" ] || { echo "con la ventana puesta toca la ruta: $(cat "$T/pedido" "$T/salida")"; exit 1; }
+    vigilar 'default via 192.0.2.1 dev eth0 proto static '
+    [ "$(cat "$T/pedido")" = '-4 route change default via 192.0.2.1 dev eth0 proto static initcwnd 48 initrwnd 32' ] ||
+        { echo "la ventana perdida no vuelve: «$(cat "$T/pedido")»"; exit 1; }
+    dos='default via 192.0.2.1 dev eth0 proto dhcp src 192.0.2.9 metric 100'
+    vigilar "$dos initcwnd 48 initrwnd 32 " "$dos "
+    [ ! -s "$T/pedido" ] || { echo "la ruta repetida del DHCP se cambia una y otra vez: «$(cat "$T/pedido")»"; exit 1; }
+    : > "$T/r-parado"
+    vigilar 'default via 192.0.2.1 dev eth0 proto static '
+    [ ! -s "$T/pedido" ] || { echo "con el servicio parado la vuelve a poner"; exit 1; }
+    # «estado» usa la misma cuenta.
+    . "$AQUI/piezas/red.sh"
+    red_por_defecto() { printf '%s\n' "$RUTAS_DICE"; }
+    RUTAS_DICE="$dos initcwnd 48 initrwnd 32
+$dos "
+    [ -z "$(red_sin_ventana 48)" ] || { echo "estado: ruta repetida dada por perdida"; exit 1; }
+    RUTAS_DICE="$dos "
+    [ -n "$(red_sin_ventana 48)" ] || { echo "estado: no ve la ventana perdida"; exit 1; }
+)
+if r=$(prueba_red_vigilar 2>&1); then
+    si "red: la ventana que quita la red vuelve sola, sin tocar las rutas que ya la llevan"
+else
+    no "red, vigilar: $r"
+fi
+# 10c. Si la ruta no admite la ventana, la instalación se queda a medias y su aviso dice que «quitar» la deshace.
+prueba_red_a_medias() (
+    T=$(mktemp -d)
+    trap 'rm -rf "$T"' EXIT
+    . "$AQUI/piezas/red.sh"
+    ESTADO_DIR=$T/estado COPIAS_DIR=$T/estado/copias
+    mkdir -p "$COPIAS_DIR" "$T/sys" "$T/sbin" "$T/nwd" "$T/bin"
+    # Nunca la orden de verdad: cambiaría las rutas de la máquina donde se prueba.
+    printf '#!/bin/sh\nexit 2\n' > "$T/bin/ip"
+    chmod 755 "$T/bin/ip"
+    export PATH=$T/bin:$PATH
+    red_rutas() {
+        RED_SBIN=$T/sbin/ventana RED_UNIDAD=$T/sys/ventana.service RED_VIGILAR=$T/sys/vigilar.service
+        RED_CADA=$T/sys/vigilar.timer RED_NWD=$T/nwd/50-ventana RED_NM=$T/no-hay/50-ventana RED_VENTANA=48 RED_RECEPCION=32
+    }
+    red_por_defecto() { echo 'default via 192.0.2.1 dev eth0 proto static '; }
+    systemctl() { [ "$1 ${2:-}" != 'restart optimizar-ventana-inicial' ]; }
+    if (red_instalar) > "$T/salida" 2>&1; then echo "la ventana no entra y dice que está puesta"; exit 1; fi
+    [ -f "$T/sbin/ventana" ] && [ -f "$T/sys/vigilar.timer" ] || { echo "la prueba no llega a dejar nada a medias"; exit 1; }
+    red_quitar > "$T/salida" 2>&1
+    r=$(find "$T/sys" "$T/sbin" "$T/nwd" "$ESTADO_DIR" -type f)
+    [ -z "$r" ] || { echo "«quitar» deja puesto: $r"; exit 1; }
+)
+if r=$(prueba_red_a_medias 2>&1); then
+    si "red: si la ventana no entra, «quitar» deja la máquina como estaba"
+else
+    no "red, a medias: $r"
+fi
 enchufes=''
 grep -E '^PIEZAS=\(.*\bred\b' "$AQUI/optimizar.sh" >/dev/null || enchufes+=' optimizar.sh no conoce la pieza;'
 grep -E '^ +ventana \\$' "$AQUI/optimizar.sh" >/dev/null || enchufes+=' optimizar.sh no conoce --ventana;'
 grep -F 'ExecStop=/usr/local/sbin/optimizar-ventana-inicial quitar' "$PLANTILLAS/optimizar-ventana-inicial.service" >/dev/null ||
     enchufes+=' parar el servicio no quita la ventana;'
 grep -F 'RED_SBIN=/usr/local/sbin/optimizar-ventana-inicial' "$AQUI/piezas/red.sh" >/dev/null || enchufes+=' la unidad no llama al guion que se instala;'
+grep -F 'ExecStart=/usr/local/sbin/optimizar-ventana-inicial vigilar' "$PLANTILLAS/optimizar-ventana-vigilar.service" >/dev/null &&
+    grep -F 'systemctl enable --quiet optimizar-ventana-vigilar.timer' "$AQUI/piezas/red.sh" >/dev/null &&
+    grep -F 'reponer "$RED_CADA"' "$AQUI/piezas/red.sh" >/dev/null || enchufes+=' nadie repone la ventana si la red la quita;'
 if [ -n "$enchufes" ]; then no "red: piezas sin enchufar:$enchufes"; else si "red: enchufada a optimizar.sh y a su servicio"; fi
 
 # 12. La pieza h3 (05/12/2026). El parche de la ventana encaja en la línea de Nginx y no toca nada con 10; el lector de la
@@ -1411,6 +1612,447 @@ else
     no "$r"
 fi
 
+# 21c. La revisión periódica (22/12/2026). Al actualizarse, un panel rehízo los pools de PHP-FPM y se llevó la marca: la
+#      portada seguía saliendo de la copia y las fichas no se guardaban, sin ningún aviso en cuatro días. Con una tienda y
+#      un PHP-FPM de pega (la tienda lleva la marca si estaba en su pool la última vez que se recargó): la repone, también
+#      si el panel ha cambiado la versión de PHP; no toca nada si la tienda no contesta; si con ella la tienda falla, la
+#      quita y no insiste; no tapa el auto_prepend_file de otro; y si algo la quita sin parar, deja de recargar PHP-FPM.
+revisar_tienda() {
+    mal() { echo "$*"; cat "$T/salida" 2>/dev/null; exit 1; }
+    T=$(mktemp -d)
+    trap 'rm -rf "$T"' EXIT
+    ESTADO_DIR=$T/estado ETC_DIR=$T/etc PHP_ETC=$T/php PHP_SBIN=$T/sbin CVD_OPT=$T/opt
+    M=$T/opt/marca-prueba.php
+    P1=$T/php/8.1/fpm/pool.d/tienda.test.conf P3=$T/php/8.3/fpm/pool.d/tienda.test.conf
+    mkdir -p "$ESTADO_DIR" "$ETC_DIR" "$T/opt" "$T/web" "$T/sbin" "$(dirname "$P1")" "$(dirname "$P3")"
+    : > "$M"
+    for v in 8.1 8.3; do
+        printf '#!/bin/sh\nexit 0\n' > "$T/sbin/php-fpm$v"
+        chmod 755 "$T/sbin/php-fpm$v"
+    done
+    sleep() { :; }
+    flock() { :; }
+    systemctl() {
+        case "$1" in
+        is-active) [ "${*: -1}" != optimizar-php-fpm ] ;;
+        reload)
+            echo "$2" >> "$T/recargados"
+            rm -f "$T/cargada"
+            ! grep -qsF "php_admin_value[auto_prepend_file] = $M" "$(cat "$T/en-uso")" || : > "$T/cargada"
+            ;;
+        esac
+    }
+    curl() { # la tienda: contesta $T/codigo o, con la marca cargada, $T/con-marca; «/» puede mandar a otra parte
+        local url=${*: -1} cod
+        cod=$(cat "$T/codigo")
+        if [ -s "$T/manda" ] && [ "$url" = http://127.0.0.1:8080/ ]; then
+            printf 'HTTP/1.1 302 Found\r\nLocation: %s\r\n\r\n' "$(cat "$T/manda")"
+            return 0
+        fi
+        [ ! -e "$T/cargada" ] || cod=$(cat "$T/con-marca")
+        printf 'HTTP/1.1 %s X\r\nServer: Apache\r\n' "$cod"
+        if [ -e "$T/cargada" ] && [ "$cod" = 200 ]; then printf 'X-Cvd-Pagina: publica\r\n'; fi
+        printf '\r\n'
+    }
+    OPT=([nombre]=prueba)
+    # Como la deja el instalador y como la deja el panel después de rehacer el pool.
+    de_cero() {
+        rm -f "$ESTADO_DIR"/* "$T/recargados" "$T/cargada" "$T/manda" "$P1" "$P3" "$T/registro"
+        echo 200 > "$T/codigo"
+        echo 200 > "$T/con-marca"
+        printf '%s' "$P1" > "$T/en-uso"
+        printf '[tienda.test]\nuser = web\n' > "$P1"
+        printf '%s\n' "E_HOST=tienda.test" "E_ORIGEN=127.0.0.1:8080" "E_ORIGEN_CREADO=0" "E_ORIGEN_MARCA=''" "E_MARCA_MODO=pool" \
+            "E_MARCA_PHP=$M" "E_POOL=$P1" "E_PHP_SERVICIO=php8.1-fpm" "E_RAIZ=$T/web" "E_LOG=$T/registro" \
+            "E_INSTALADA=hoy" > "$ESTADO_DIR/cvd-prueba.estado"
+    }
+    revisar() { # deja en $r «código|servicios recargados»
+        local c=0
+        rm -f "$T/recargados"
+        (cvd_revisar) > "$T/salida" 2>&1 || c=$?
+        r="$c|$(cat "$T/recargados" 2>/dev/null | tr '\n' ' ')"
+    }
+    con_marca() { grep -cF "php_admin_value[auto_prepend_file] = $M" "$1"; }
+}
+prueba_revisar() (
+    revisar_tienda
+    de_cero
+    cvd_pool_poner "$P1" prueba "$M" || mal "no se pone en el pool"
+    : > "$T/cargada"
+    revisar
+    [ "$r" = '0|' ] && [ ! -s "$T/salida" ] || mal "revisar: con la marca cargada tiene que callar y no recargar: $r"
+
+    de_cero
+    revisar
+    [ "$r" = '0|php8.1-fpm ' ] && [ "$(con_marca "$P1")" = 1 ] || mal "revisar: el panel quita la marca y no vuelve: $r"
+    grep -qE ' bien$' "$ESTADO_DIR/cvd-prueba.marca" || mal "revisar: no apunta la reposición"
+    revisar
+    [ "$r" = '0|' ] || mal "revisar: repuesta, vuelve a recargar: $r"
+
+    # El pool la lleva y PHP-FPM no la ha leído (una copia restaurada sin recargar).
+    de_cero
+    cvd_pool_poner "$P1" prueba "$M"
+    revisar
+    [ "$r" = '0|php8.1-fpm ' ] && [ "$(con_marca "$P1")" = 1 ] || mal "revisar: en el pool y sin cargar, no recarga: $r"
+
+    # El panel pasa la tienda a otra versión de PHP: borra el pool de la de antes.
+    de_cero
+    mv "$P1" "$P3"
+    printf '%s' "$P3" > "$T/en-uso"
+    revisar
+    [ "$r" = '0|php8.3-fpm ' ] && [ "$(con_marca "$P3")" = 1 ] || mal "revisar: con otra versión de PHP no sigue a la tienda: $r"
+    (estado_leer cvd-prueba && [ "$E_POOL|$E_PHP_SERVICIO|$E_FPM_BIN|$E_PHP_V" = "$P3|php8.3-fpm|$T/sbin/php-fpm8.3|8.3" ]) ||
+        mal "revisar: no apunta el pool nuevo, y «quitar» no sabría de dónde sacarla"
+
+    # «/» manda a la portada del idioma, o a otra web.
+    de_cero
+    echo https://tienda.test/es/ > "$T/manda"
+    revisar
+    [ "$r" = '0|php8.1-fpm ' ] || mal "revisar: no sigue la redirección al idioma: $r"
+    de_cero
+    echo https://tienda.test.otra.test/es/ > "$T/manda"
+    revisar
+    [ "$r" = '0|' ] || mal "revisar: con una redirección a otra web no se sabe nada y recarga: $r"
+)
+prueba_revisar_limites() (
+    revisar_tienda
+    de_cero
+    echo 503 > "$T/codigo"
+    revisar
+    [ "$r" = '0|' ] && [ "$(con_marca "$P1")" = 0 ] || mal "revisar: con la tienda sin contestar toca PHP-FPM: $r"
+
+    de_cero
+    echo 500 > "$T/con-marca"
+    revisar
+    [ "$r" = '1|php8.1-fpm php8.1-fpm ' ] && [ "$(con_marca "$P1")" = 0 ] && [ ! -e "$T/cargada" ] ||
+        mal "revisar: con la marca la tienda falla y no se quita: $r"
+    revisar
+    [ "$r" = '1|' ] || mal "revisar: tras fallar insiste y vuelve a recargar PHP-FPM: $r"
+
+    de_cero
+    echo 'php_admin_value[auto_prepend_file] = /otro/muro.php' >> "$P1"
+    revisar
+    [ "$r" = '1|' ] && [ "$(con_marca "$P1")" = 0 ] || mal "revisar: tapa el auto_prepend_file de otro: $r"
+
+    de_cero
+    for i in 1 2 3 4 5 6; do echo "$(date +%s) bien"; done > "$ESTADO_DIR/cvd-prueba.marca"
+    revisar
+    [ "$r" = '1|' ] || mal "revisar: algo la quita sin parar y sigue recargando PHP-FPM: $r"
+    for i in 1 2 3 4 5 6; do echo "$(($(date +%s) - 30000)) mal"; done > "$ESTADO_DIR/cvd-prueba.marca"
+    revisar
+    [ "$r" = '0|php8.1-fpm ' ] || mal "revisar: lo de hace más de 6 horas no cuenta: $r"
+
+    # El panel a medio rehacer los pools: PHP-FPM no acepta su configuración. No se toca nada y la próxima vez se repone.
+    de_cero
+    printf '#!/bin/sh\necho "syntax error" >&2\nexit 78\n' > "$T/sbin/php-fpm8.1"
+    revisar
+    [ "$r" = '1|' ] && [ "$(con_marca "$P1")" = 0 ] || mal "revisar: toca el pool con PHP-FPM sin aceptar su configuración: $r"
+    printf '#!/bin/sh\nexit 0\n' > "$T/sbin/php-fpm8.1"
+    revisar
+    [ "$r" = '0|php8.1-fpm ' ] && [ "$(con_marca "$P1")" = 1 ] ||
+        mal "revisar: cuando PHP-FPM vuelve a aceptar su configuración no repone la marca: $r"
+
+    # Las copias de la última hora: la portada aparte; lo viejo y lo que no es un 200 no cuenta.
+    de_cero
+    cvd_pool_poner "$P1" prueba "$M"
+    : > "$T/cargada"
+    ahora=$(date +%s)
+    {
+        echo "$((ahora - 9000)).123 200 d gzip HIT /5-vieja"
+        echo "$ahora.123 200 d gzip HIT /"
+        echo "$ahora.123 200 m  HIT /es/?page=2"
+        echo "$ahora.123 200 d gzip MISS /es/"
+        echo "$ahora.123 200 d gzip STALE /12-categoria"
+        echo "$ahora.123 200 d gzip EXPIRED /marcas/ficha"
+        echo "$ahora.123 404 d gzip MISS /no-existe"
+    } > "$T/registro"
+    [ "$(cvd_copias_hora "$T/registro")" = '2 3 1 2' ] || mal "copias de la última hora: $(cvd_copias_hora "$T/registro")"
+    revisar
+    [ "$r" = '0|' ] || mal "revisar: con pocas visitas avisa: $r"
+    for ((i = 0; i < 120; i++)); do echo "$ahora.123 200 d gzip MISS /marcas/ficha-$i"; done >> "$T/registro"
+    revisar
+    [ "$r" = '1|' ] && grep -F '1 de 122' "$T/salida" > /dev/null || mal "revisar: 1 copia de 122 páginas y no avisa: $r"
+)
+if r=$(prueba_revisar 2>&1); then
+    si "revisar: la marca que se lleva un panel vuelve sola, también si cambia la versión de PHP"
+else
+    no "$r"
+fi
+if r=$(prueba_revisar_limites 2>&1); then
+    si "revisar: si la tienda falla con la marca la quita y no insiste, no tapa otro auto_prepend_file y avisa si no hay copias"
+else
+    no "$r"
+fi
+# La instalación retira la marca porque la tienda falla con ella (dos sitios: al ponerla en el pool y al probar una visita con
+# cookie): queda apuntado, y la revisión de cada 5 minutos ni la repone ni falla sin parar.
+prueba_marca_retirada() (
+    revisar_tienda
+    MODO() { sed -n 's/^E_MARCA_MODO=//p' "$ESTADO_DIR/cvd-prueba.estado"; }
+    cvd_codigo_origen() { curl http://127.0.0.1:8080/es/ | sed -n 's#^HTTP/[0-9.]* \([0-9]*\).*#\1#p'; }
+    cvd_deshacer() { echo "DESHACE $*"; exit 7; }
+    PHP_POOL=$P1 PHP_FPM_BIN=$T/sbin/php-fpm8.1 PHP_SERVICIO=php8.1-fpm CVD_MARCA_EN='' CVD_MARCA_MODO=pool CVD_MARCA=1
+    instala() { # orden: la ejecuta y deja en $r «código|MARCA_MODO apuntado»
+        local c=0
+        ( "$@"; echo "marca=$CVD_MARCA" ) > "$T/salida" 2>&1 || c=$?
+        r="$c|$(MODO)"
+    }
+    # Con la tienda bien, la marca se queda y sigue apuntada: la revisión la repone si un panel la quita.
+    de_cero
+    instala cvd_marca_en_pool prueba "$M"
+    [ "$r" = '0|pool' ] && [ "$(con_marca "$P1")" = 1 ] && grep -qx marca=1 "$T/salida" || mal "marca: con la tienda bien no se queda: $r"
+
+    # Con ella la tienda da un 500.
+    de_cero
+    echo 500 > "$T/con-marca"
+    instala cvd_marca_en_pool prueba "$M"
+    [ "$r" = '0|no' ] && [ "$(con_marca "$P1")" = 0 ] && grep -qx marca=0 "$T/salida" || mal "marca: la tienda falla con ella en el pool: $r"
+    revisar
+    [ "$r" = '0|' ] && [ "$(con_marca "$P1")" = 0 ] && [ ! -s "$T/salida" ] || mal "revisar: repone la marca que retiró la instalación: $r"
+
+    # El fallo sale después, con una visita que ya trae cookie.
+    de_cero
+    cvd_pool_poner "$P1" prueba "$M"
+    echo 500 > "$T/con-marca"
+    instala cvd_marca_retirar prueba "$M" 500
+    [ "$r" = '0|no' ] && [ "$(con_marca "$P1")" = 0 ] || mal "marca: no se retira del pool: $r"
+    revisar
+    [ "$r" = '0|' ] && [ "$(con_marca "$P1")" = 0 ] || mal "revisar: repone la marca retirada tras la visita con cookie: $r"
+
+    # Si no se puede quitar del pool, se deshace la instalación y sigue apuntada: «quitar» tiene que saber dónde está.
+    de_cero
+    cvd_pool_poner "$P1" prueba "$M"
+    ( cvd_marca_fuera() { return 1; }; instala cvd_marca_retirar prueba "$M" 500; echo "$r" > "$T/r" )
+    [ "$(cat "$T/r")" = '7|pool' ] || mal "marca: no se ha podido quitar y no se deshace: $(cat "$T/r")"
+
+    # Con la marca en el servidor de visitas directas (--marca=origen) sale de él, y la revisión no falla cada 5 minutos.
+    CVD_MARCA_MODO=origen
+    for caso in 0 1; do
+        de_cero
+        estado_poner cvd-prueba MARCA_MODO origen
+        ( cvd_origenes() { echo "origen sin marca: «$1»"; }
+          nginx_probar_y_recargar() { return "$caso"; }
+          instala cvd_marca_retirar prueba "$M" ''
+          echo "$r" > "$T/r" )
+        grep -qx 'origen sin marca: «»' "$T/salida" || mal "marca: no se rehace el servidor de visitas directas"
+        toca='0|no'
+        [ "$caso" = 0 ] || toca='7|origen'
+        [ "$(cat "$T/r")" = "$toca" ] || mal "marca en el origen, con Nginx contestando $caso: $(cat "$T/r")"
+        [ "$caso" = 0 ] || break
+        revisar
+        [ "$r" = '0|' ] || mal "revisar: falla por la marca que se retiró del origen: $r"
+    done
+)
+if r=$(prueba_marca_retirada 2>&1); then
+    si "marca: si la instalación la retira porque la tienda falla con ella, la revisión de cada 5 minutos no la vuelve a poner"
+else
+    no "$r"
+fi
+
+# HTTP/2 se enciende de una forma hasta Nginx 1.25.0 y de otra desde el 1.25.1; con la que no toca, Nginx no arranca.
+prueba_http2_como() (
+    mal() { echo "$*"; exit 1; }
+    T=$(mktemp -d)
+    trap 'rm -rf "$T"' EXIT
+    for caso in '1.9.15 listen' '1.18.0 listen' '1.22.1 listen' '1.24.0 listen' '1.25.0 listen' '1.25.1 on' '1.25.10 on' '1.30.9 on' '1.31.11 on'; do
+        for de in variable orden; do
+            NGINX_V=''
+            nginx() { echo "nginx version: nginx/${caso% *} (Ubuntu)" >&2; }
+            if [ "$de" = variable ]; then
+                NGINX_V=${caso% *}
+                nginx() { echo "nginx version: nginx/0.0.1" >&2; }
+            fi
+            r=$(cvd_http2_como)
+            case "${caso#* }:$r" in
+            'on:«http2 on;»' | "listen:«http2» en sus líneas «listen … ssl»: «listen 443 ssl http2;» (en Nginx ${caso% *} no existe «http2 on;»)") ;;
+            *) mal "HTTP/2 con Nginx ${caso% *} ($de): $r" ;;
+            esac
+        done
+    done
+    curl() { if [ "$1" = -V ]; then echo 'Features: HTTP2 HTTPS-proxy'; else printf '%s' "$habla"; fi; }
+    aviso() { echo "AVISO $*"; }
+    for caso in '1.24.0|1.1|pon «http2» en sus líneas' '1.31.11|1.1|pon «http2 on;»' '1.24.0|2|' '1.31.11|2|'; do
+        IFS='|' read -r NGINX_V habla toca <<< "$caso"
+        cvd_mirar_http2 tienda.test > "$T/salida"
+        if [ -n "$toca" ]; then
+            grep -F "$toca" "$T/salida" > /dev/null || mal "Nginx $NGINX_V sin HTTP/2: no dice cómo se enciende: $(cat "$T/salida")"
+        else
+            [ ! -s "$T/salida" ] || mal "avisa con HTTP/2 encendido: $(cat "$T/salida")"
+        fi
+    done
+    grep -F '    - $(cvd_http2_como)"' <(awk '/^cvd_instalar\(\)/ { d = 1 } d' "$AQUI/piezas/cvd.sh") > /dev/null || mal "las instrucciones del final no lo dicen"
+    # Los manuales que mandan poner «http2 on;» dan también la otra forma.
+    for f in "$AQUI/LEEME.md" "$AQUI/../README.md" "$AQUI/../README.es.md"; do
+        [ -f "$f" ] && grep -F 'http2 on;' "$f" > /dev/null || continue
+        grep -F 'listen 443 ssl http2;' "$f" > /dev/null || mal "$(basename "$f") manda «http2 on;» sin decir qué poner antes de Nginx 1.25.1"
+    done
+)
+if r=$(prueba_http2_como 2>&1); then
+    si "HTTP/2: se dice la forma que admite el Nginx que hay, también en los manuales"
+else
+    no "$r"
+fi
+
+enchufes=''
+grep -F 'cvd_marca_retirar "$n" "$marca" "$cod_http"' "$AQUI/piezas/cvd.sh" > /dev/null || enchufes+=' instalar no retira la marca con la que falla la tienda;'
+grep -F 'optimizar.sh revisar cvd --nombre=@N@' "$PLANTILLAS/cvd-revisar.service" > /dev/null || enchufes+=' la unidad no lanza «revisar»;'
+grep -E '^    cvd_revisar$' "$AQUI/optimizar.sh" > /dev/null || enchufes+=' optimizar.sh no conoce «revisar»;'
+grep -F 'if cvd_revisar_poner "$n"; then' "$AQUI/piezas/cvd.sh" > /dev/null || enchufes+=' instalar no pone el temporizador;'
+grep -F 'local -a unidades=("cvd-revisar-$n.timer" "cvd-revisar-$n.service"' "$AQUI/piezas/cvd.sh" > /dev/null &&
+    grep -F 'cvd_reponer "$CVD_UNIDADES/cvd-revisar-$n.timer"' "$AQUI/piezas/cvd.sh" > /dev/null || enchufes+=' quitar no quita el temporizador;'
+if [ -n "$enchufes" ]; then no "revisar: piezas sin enchufar:$enchufes"; else si "revisar: enchufada a optimizar.sh, a instalar y a quitar"; fi
+
+# 21a. Las listas del núcleo crecen con el instalador y «reparar» las lleva a una tienda ya instalada (22/12/2026: una
+# tienda real seguía con las del día en que se instaló y dos módulos nuevos tiraban toda la caché 2.300 veces al día).
+prueba_listas_al_dia() (
+    mal() { echo "$*"; exit 1; }
+    T=$(mktemp -d)
+    trap 'rm -rf "$T"' EXIT
+    CVD_N=prueba CVD_C=cvd_prueba CVD_BD=mi_tienda CVD_P=ps_ CVD_NCUBOS=64 CVD_EXCLUIR=mi_registro
+    CVD_CONFIG_IGNORAR='' CVD_IGNORAR_COLUMNAS=''
+    columnas=$'ps_configuration\t0\tid:int name:varchar value:text\nps_ybc_blog_post\t0\tid:int click_number:int title:varchar'
+    # MariaDB de mentira: contesta lo que hay instalado y apunta, en orden, todo lo que se le manda escribir.
+    sql() {
+        local o l tab
+        if [ $# = 0 ]; then
+            o=$(cat)
+            if [ -e "$T/falla" ] && [[ "$o" == *"$(cat "$T/falla")"* ]]; then return 1; fi
+            printf '%s\n' "$o" >> "$T/escrito"
+            return 0
+        fi
+        o="$*"
+        if [ -e "$T/falla" ] && [[ "$o" == *"$(cat "$T/falla")"* ]]; then return 1; fi
+        case "$o" in
+        *"CONCAT('DROP TRIGGER"*) cat "$T/sobran" ;;
+        *'GROUP_CONCAT(CONCAT(c.COLUMN_NAME'*)
+            # Solo las tablas por las que se pregunta.
+            while IFS= read -r l; do
+                tab=${l%%$'\t'*}
+                [[ "$o" != *"'$tab'"* ]] || printf '%s\n' "$l"
+            done <<< "$columnas"
+            ;;
+        *'CONCAT(TRIGGER_NAME'*) cat "$T/puestos" ;;
+        *'SELECT tabla FROM'*) cat "$T/excluidas" ;;
+        *) echo "consulta que no se esperaba: $o" >> "$T/escrito" ;;
+        esac
+    }
+    cvd_definidor() { echo definidor >> "$T/escrito"; }
+    cvd_bd() { echo 'todo rehecho' >> "$T/escrito"; }
+    # instalada: la tienda tal como la deja la versión actual del instalador.
+    instalada() {
+        { cvd_excluidas; echo mi_registro; } | sed 's/^/ps_/' > "$T/excluidas"
+        cvd_sql_disparadores <<< "$columnas" | sed -E 's/^.* TRIGGER `mi_tienda`\.`([^`]+)` .* FOR EACH ROW (.*);;$/\1 \2/' > "$T/puestos"
+        : > "$T/sobran"
+        : > "$T/escrito"
+        rm -f "$T/falla"
+    }
+    listos=0 calendario=0
+    instalada
+    [ "$(wc -l < "$T/puestos")" = 6 ] || mal "la prueba no genera los seis disparadores de las dos tablas"
+    cvd_listas_al_dia > "$T/salida" || mal "falla con todo al día"
+    if [ -s "$T/escrito" ] || [ -s "$T/salida" ]; then mal "con todo al día escribe: $(head -c 300 "$T/escrito" "$T/salida")"; fi
+
+    # Una tabla que estrena el núcleo.
+    instalada
+    sed -i '/^ps_datalayer_meta_view$/d' "$T/excluidas"
+    echo 'DROP TRIGGER IF EXISTS `mi_tienda`.`cvd_ps_datalayer_meta_view_i`;' > "$T/sobran"
+    cvd_listas_al_dia > "$T/salida" || mal "falla con una tabla nueva"
+    grep -F "INSERT IGNORE INTO \`cvd_prueba\`.excluidas VALUES ('ps_datalayer_meta_view');" "$T/escrito" > /dev/null || mal "la tabla nueva no entra en la lista"
+    [ "$(grep -c '^INSERT' "$T/escrito")" = 1 ] || mal "vuelve a meter tablas que ya estaban"
+    grep '^DELETE FROM `cvd_prueba`.columnas ' "$T/escrito" > /dev/null || mal "la tabla nueva sigue en la huella de columnas"
+    [ "$(grep -nE '^(INSERT|DROP)' "$T/escrito" | sed 's/^[0-9]*:\([A-Z]*\).*/\1/' | tr '\n' ' ')" = 'INSERT DROP ' ] ||
+        mal "quita el disparador antes de que la tabla esté en la lista: el vigilante apagaría la caché"
+    grep '^SET SESSION lock_wait_timeout=5;' "$T/escrito" > /dev/null || mal "espera sin tope a que la tabla quede libre"
+    if grep -E 'CREATE OR REPLACE|definidor|SET v = v|todo rehecho' "$T/escrito" > /dev/null; then mal "rehace disparadores o vacía la caché sin hacer falta"; fi
+    grep -F '1 nombres de tabla más' "$T/salida" > /dev/null || mal "no dice lo que ha hecho: $(cat "$T/salida")"
+
+    # Un disparador que se quedó puesto en una tabla ya excluida (la vez anterior estaba ocupada).
+    instalada
+    echo 'DROP TRIGGER IF EXISTS `mi_tienda`.`cvd_ps_datalayer_meta_view_i`;' > "$T/sobran"
+    cvd_listas_al_dia > /dev/null || mal "falla con un disparador de sobra"
+    grep '^DROP TRIGGER' "$T/escrito" > /dev/null || mal "no quita el disparador que quedó de la vez anterior"
+
+    # Claves de configuración nuevas: cambian los tres disparadores de esa tabla y nada más.
+    instalada
+    sed -i 's/|^(RRSSFEED_[^$]*[$]//' "$T/puestos"
+    cvd_listas_al_dia > "$T/salida" || mal "falla con claves nuevas"
+    [ "$(grep -c '^CREATE OR REPLACE' "$T/escrito")" = 3 ] || mal "claves nuevas: cambia $(grep -c '^CREATE OR REPLACE' "$T/escrito") disparadores y son 3"
+    [ "$(grep '^CREATE OR REPLACE' "$T/escrito" | grep -c 'ON `mi_tienda`.`ps_configuration`.*RRSSFEED_')" = 3 ] || mal "claves nuevas: no son los de la configuración"
+    [ "$(grep -nE '^(definidor|CREATE)' "$T/escrito" | head -n 1 | cut -d: -f2)" = definidor ] || mal "pone disparadores sin asegurar antes la cuenta que los firma (1449)"
+    if grep -E 'SET v = v \+ 1 WHERE id = 0|todo rehecho|^INSERT' "$T/escrito" > /dev/null; then mal "claves nuevas: vacía la caché o toca la lista de tablas"; fi
+    # Una columna nueva que no cuenta (--ignorar-columnas): cambia solo el disparador de cambio de su tabla.
+    instalada
+    sed -i 's/^\(cvd_ps_ybc_blog_post_u .*SET cvd_g = NOT (\)/\1NEW.`click_number` <=> OLD.`click_number` AND /' "$T/puestos"
+    cvd_listas_al_dia > /dev/null || mal "falla con una columna nueva"
+    [ "$(grep '^CREATE OR REPLACE' "$T/escrito" | grep -c 'cvd_ps_ybc_blog_post_u')" = 1 ] && [ "$(grep -c '^CREATE OR REPLACE' "$T/escrito")" = 1 ] ||
+        mal "columna nueva: no cambia justo su disparador"
+
+    # Una tabla que sale de la lista vuelve a vigilarse: eso es rehacerlo todo.
+    instalada
+    echo ps_ya_no_se_excluye >> "$T/excluidas"
+    cvd_listas_al_dia > /dev/null || mal "falla con una tabla de menos"
+    [ "$(cat "$T/escrito")" = 'todo rehecho' ] || mal "una tabla que sale de la lista se queda sin vigilar"
+
+    # Y si MariaDB falla en cualquiera de los pasos, no dice que ha ido bien.
+    for paso in '.excluidas' "CONCAT('DROP TRIGGER" 'CONCAT(TRIGGER_NAME' 'GROUP_CONCAT(CONCAT(c.COLUMN_NAME' 'INSERT IGNORE' 'DROP TRIGGER IF' 'CREATE OR REPLACE'; do
+        instalada
+        sed -i '/^ps_datalayer_meta_view$/d' "$T/excluidas"
+        sed -i 's/|^(RRSSFEED_[^$]*[$]//' "$T/puestos"
+        echo 'DROP TRIGGER IF EXISTS `mi_tienda`.`cvd_ps_datalayer_meta_view_i`;' > "$T/sobran"
+        printf '%s' "$paso" > "$T/falla"
+        if cvd_listas_al_dia > "$T/salida" 2>&1; then mal "MariaDB falla en «$paso» y dice que ha ido bien"; fi
+        if grep -F 'listas al día' "$T/salida" > /dev/null; then mal "MariaDB falla en «$paso» y lo da por hecho"; fi
+    done
+    exit 0
+)
+if r=$(prueba_listas_al_dia 2>&1); then
+    si "listas: «reparar» las pone al día tocando solo lo que cambia y sin vaciar la caché"
+else
+    no "listas al día: $r"
+fi
+
+# 21a-1. Rehacer los disparadores sin poder leer las columnas: los de antes siguen puestos, así que la cuenta salía bien.
+prueba_bd_sin_columnas() (
+    mal() { echo "$*"; exit 1; }
+    T=$(mktemp -d)
+    trap 'rm -rf "$T"' EXIT
+    CVD_N=prueba CVD_C=cvd_prueba CVD_BD=mi_tienda CVD_P=ps_ CVD_NCUBOS=0 CVD_EXCLUIR='' CVD_CONFIG_IGNORAR='' CVD_IGNORAR_COLUMNAS=''
+    sql() {
+        if [ $# = 0 ]; then cat >> "$T/escrito"; return 0; fi
+        case "$*" in
+        *'GROUP_CONCAT(CONCAT(c.COLUMN_NAME'*)
+            [ ! -e "$T/falla" ] || return 1
+            printf 'ps_configuration\t0\tid:int name:varchar value:text\n'
+            ;;
+        *"IN ('ps_guest'"*) echo 0 ;;
+        *'COUNT(*) FROM information_schema.TRIGGERS'*) echo 3 ;;
+        *'COUNT(*) FROM information_schema.TABLES'*) echo 1 ;;
+        esac
+    }
+    cvd_definidor() { return 0; }
+    cvd_bd > "$T/salida" 2>&1 || mal "falla sin motivo: $(cat "$T/salida")"
+    [ "$(grep -c '^CREATE OR REPLACE' "$T/escrito")" = 3 ] || mal "no escribe los tres disparadores de la tabla"
+    grep 'SET v = v + 1 WHERE id = 0' "$T/escrito" > /dev/null || mal "no renueva la caché al rehacer los disparadores"
+    : > "$T/escrito"
+    touch "$T/falla"
+    if cvd_bd > "$T/salida" 2>&1; then mal "sin poder leer las columnas dice que ha ido bien"; fi
+    if grep 'SET v = v + 1 WHERE id = 0' "$T/escrito" > /dev/null; then mal "sin poder leer las columnas vacía la caché"; fi
+    exit 0
+)
+if r=$(prueba_bd_sin_columnas 2>&1); then
+    si "disparadores: si no se pueden leer las columnas, no se dan por hechos"
+else
+    no "disparadores sin columnas: $r"
+fi
+
+# 21a-2. Los dos servicios de Python, con una sola zona de memoria: con una por hilo llegaban a MemoryMax y systemd los
+# mataba (22/12/2026: 27 muertes del optimizador en 14 días en una tienda).
+memoria=''
+for u in cvd-optimizador cvd-webp; do
+    grep -x 'Environment=MALLOC_ARENA_MAX=1' "$PLANTILLAS/$u.service" > /dev/null || memoria+=" $u (zonas)"
+done
+grep -x 'Environment=MALLOC_MMAP_THRESHOLD_=131072' "$PLANTILLAS/cvd-webp.service" > /dev/null || memoria+=' cvd-webp (fotos grandes)'
+if [ -n "$memoria" ]; then no "memoria: sin ajustar en$memoria"; else si "memoria: optimizador y conversor con una sola zona para todos los hilos"; fi
+
 # 21b. --ignorar-columnas: un contador de lecturas no renueva la caché y el resto de la fila, sí.
 prueba_columnas() (
     mal() { echo "$*"; exit 1; }
@@ -1724,7 +2366,7 @@ prueba_definidor() (
     if grep -E 'ON \*\.\*|ALL PRIVILEGES|REVOKE' "$T/sql" > /dev/null; then
         mal "definidor: tiene permisos de más, o quita permisos con la tienda en marcha"
     fi
-    f=$(declare -f cvd_bd)
+    f="$(declare -f cvd_sql_disparadores) $(declare -f cvd_bd)"
     [[ "$f" == *'CREATE OR REPLACE DEFINER=`%s.def`@`localhost` TRIGGER'* ]] || mal "definidor: los disparadores no lo usan"
     [[ "$f" != *'DEFINER=CURRENT_USER'* ]] || mal "definidor: un disparador queda a nombre de quien instala"
     [[ "$f" == *'cvd_definidor'* ]] || mal "definidor: cvd_bd no crea la cuenta"
@@ -1789,10 +2431,16 @@ prueba_njs() (
     carrito_js=$T/carrito.js
     ! command -v cygpath > /dev/null 2>&1 || carrito_js=$(cygpath -m "$carrito_js")
     SUST=([N]=prueba [CUBOS]=64 [IDIOMAS]='es|en' [COOKIES]='st_list_grid|vista' [FECHA]="$(hoy)"
-        [CARRITO]=no [CARRITO_JS]="$(cygpath -m "$T" 2>/dev/null || echo "$T")/carrito.js" [RESPALDO]=0 [CAMPANAS]=compartidas)
+        [CARRITO]=no [CARRITO_JS]="$(cygpath -m "$T" 2>/dev/null || echo "$T")/carrito.js" [RESPALDO]=0 [CAMPANAS]=compartidas
+        [CAMPANAS_PHP]='')
     BLOQUE=()
     rellenar "$PLANTILLAS/cvd.js" "$T/cvd.mjs"
     node "$AQUI/pruebas-cvd.mjs" "$T/cvd.mjs" || exit 1
+    # Con módulos activos que leen en PHP la etiqueta de su plataforma: esas visitas quedan como llegan, las demás no.
+    SUST[CAMPANAS_PHP]='|epik=|ttclid='
+    rellenar "$PLANTILLAS/cvd.js" "$T/cvd-etiquetas.mjs"
+    SUST[CAMPANAS_PHP]=''
+    node "$AQUI/pruebas-cvd.mjs" "$T/cvd-etiquetas.mjs" etiquetas || exit 1
     # El respaldo: la versión anterior vale durante la ventana y el resto del tiempo no.
     SUST[RESPALDO]=120
     rellenar "$PLANTILLAS/cvd.js" "$T/cvd-respaldo.mjs"
@@ -2608,6 +3256,109 @@ if command -v nginx > /dev/null && [ "$(id -u)" = 0 ]; then
     fi
 fi
 
+# Con Nginx de verdad: de una página que el navegador prepara por adelantado, qué se sirve y qué se rechaza cuando no está
+# en la caché (22/12/2026: el cartel de una portada recibía un 503).
+prueba_precarga() (
+    set -u
+    mal() { echo "$*"; exit 1; }
+    T=$(mktemp -d)
+    trap 'nginx -p "$T" -c "$T/n.conf" -s stop > /dev/null 2>&1; rm -rf "$T"' EXIT
+    chmod 755 "$T"
+    P=18919
+    {
+        printf 'pid %s/n.pid;\nerror_log %s/e.log;\nevents {}\nhttp {\n access_log off;\n map $uri $cvd_prueba_directa { default 1; ~^/copia 0; }\n' "$T" "$T"
+        tr -d '\r' < "$AQUI/plantillas/cvd-prestashop.conf" | sed 's/@N@/prueba/g' > "$T/borde"
+        awk '/^map .* \$cvd_prueba_precarga(_mala)? \{/ { d = 1 } d { print } /^}/ { d = 0 }' "$T/borde"
+        printf ' server { listen 127.0.0.1:%s; error_page 418 = @cvd_prueba_directa;\n' "$P"
+        # Las dos comprobaciones, las de la plantilla; lo que viene detrás, de pega.
+        awk '/^    listen @BORDE@/ { s = 1 }
+            s && (/^    location \/ \{$/ || /^    location @cvd_prueba_directa \{$/) { print; d = 1; next }
+            d && /^        if \(\$cvd_prueba_(precarga|precarga_mala|directa)\) \{$/ { c = 1 }
+            c { print }
+            c && /^        }$/ { c = 0 }
+            d && /^    }$/ { print (++v == 1 ? "        return 200 copia;" : "        return 200 tienda;"); print; d = 0 }' "$T/borde"
+        printf ' }\n}\n'
+    } > "$T/n.conf"
+    nginx -p "$T" -c "$T/n.conf" > "$T/arranque" 2>&1 || mal "no arranca: $(head -c 300 "$T/arranque")"
+    while read -r toca ruta destino cabecera; do
+        r=$(curl -s --max-time 10 -w ' %{http_code}' -H "Sec-Fetch-Dest: $destino" ${cabecera:+-H "Sec-Purpose: $cabecera"} "http://127.0.0.1:$P$ruta" |
+            tr -d '\r\n' | sed -E 's/^.*<html>.* 503$/503/; s/ 200$//')
+        [ "$r" = "$toca" ] || mal "$ruta como $destino con «$cabecera»: «$r» y tocaba $toca"
+    done <<'FIN'
+copia /copia document prefetch
+copia /copia document prefetch;prerender
+copia /copia image prefetch;prerender
+503 /carrito document prefetch
+503 /carrito document prefetch;prerender
+503 /consulta empty prefetch;prerender
+tienda /cartel_sin_extension image prefetch;prerender
+tienda /modulo/guion script prefetch;prerender
+tienda /cartel_sin_extension image
+tienda /carrito document
+FIN
+)
+if command -v nginx > /dev/null && [ "$(id -u)" = 0 ]; then
+    if r=$(prueba_precarga 2>&1); then
+        si "con una Nginx de verdad, a una página pintada por adelantado no le faltan sus fotos y otra página que iría a la tienda se rechaza"
+    else
+        no "precarga: $r"
+    fi
+fi
+
+# Con Nginx de verdad: qué idioma del navegador le llega a PrestaShop en lo que va directo. Con --pais-navegador=compartido,
+# ninguno si el visitante todavía no tiene cookie de la tienda (22/12/2026: la página, de la copia, decía un precio y al
+# elegir talla PrestaShop contestaba con el de su país, sin IVA); en una dirección sin idioma, siempre.
+prueba_pais_compartido() (
+    set -u
+    mal() { echo "$*"; exit 1; }
+    T=$(mktemp -d)
+    trap 'nginx -p "$T" -c "$T/n.conf" -s stop > /dev/null 2>&1; rm -rf "$T"' EXIT
+    chmod 755 "$T"
+    P1=18931 P2=18932
+    n=prueba js=$T/cvd.js conf=$T/cvd.conf log=$T/aprende.log rutas='' cod_br='' br_f='' br_p='' webp_up='' webp_mapa=''
+    regla='' cab='' limpia=''
+    CVD_N=prueba CVD_NCUBOS=64 CVD_IDIOMAS='es|en' CVD_OPT=$T CVD_ORIGEN=127.0.0.1:$P1 CVD_BORDE=127.0.0.1:8082
+    CVD_CONTROL=127.0.0.1:8083 CVD_COMPRESOR=127.0.0.1:8084 CVD_COMPRESOR_HTML=127.0.0.1:8085 CVD_DIRECTO=127.0.0.1:$P1
+    CVD_CACHE=/var/cache/nginx/cvd-prueba CVD_TAMANO=1g CVD_ARGS='' CVD_CUERPO=1m CVD_HOST=tienda.test CVD_TOPE=1m
+    CVD_OPT_CLAVE=00000000 CVD_OPT_TXT='' CVD_PAGINAS='' CVD_GEO=0 CVD_RESPALDO=0
+    cvd_lista_escribir idiomas 'es en' "$T/idioma-prueba.conf"
+    for CVD_PAIS_NAV in compartido directo; do
+        ( cvd_pintar_borde ) > "$T/salida" 2>&1 || mal "no se rellena: $(head -c 300 "$T/salida")"
+        {
+            printf 'pid %s/n.pid;\nerror_log %s/e.log;\nevents {}\nhttp {\n access_log off;\n' "$T" "$T"
+            printf ' server { listen 127.0.0.1:%s; location / { return 200 "idioma=$http_accept_language."; } }\n' "$P1"
+            awk '/^map .* \$cvd_prueba_(sinidioma|idioma_php) \{/ { d = 1 } d { print } /^}/ { d = 0 }' "$T/cvd.conf"
+            printf ' server { listen 127.0.0.1:%s;\n  location / { proxy_pass http://127.0.0.1:%s;\n' "$P2" "$P1"
+            # Del bloque de lo que va directo, las cabeceras que se le ponen al idioma.
+            awk '/^    location @cvd_prueba_directa \{/ { d = 1 } d && /proxy_set_header Accept-Language / { print } d && /^    }/ { exit }' "$T/cvd.conf"
+            printf '  }\n }\n}\n'
+        } > "$T/n.conf"
+        nginx -p "$T" -c "$T/n.conf" > "$T/arranque" 2>&1 || mal "no arranca: $(head -c 300 "$T/arranque")"
+        while IFS='|' read -r compartido directo ruta cookies; do
+            toca=$compartido
+            [ "$CVD_PAIS_NAV" = compartido ] || toca=$directo
+            r=$(curl -s --max-time 10 -H 'Accept-Language: en-US,en;q=0.9' ${cookies:+-H "Cookie: $cookies"} "http://127.0.0.1:$P2$ruta")
+            [ "$r" = "idioma=$toca." ] || mal "$CVD_PAIS_NAV, $ruta con las cookies «$cookies»: «$r» y tocaba «$toca»"
+        done <<'FIN'
+|en-US,en;q=0.9|/es/ficha|
+|en-US,en;q=0.9|/en/ficha?refresco=1|PHPSESSID=a; cvd_p=1
+en-US,en;q=0.9|en-US,en;q=0.9|/es/ficha|PHPSESSID=a; PrestaShop-0a1b=x; cvd_p=1
+en-US,en;q=0.9|en-US,en;q=0.9|/es/ficha|PrestaShop-0a1b=x
+en-US,en;q=0.9|en-US,en;q=0.9|/|
+en-US,en;q=0.9|en-US,en;q=0.9|/modulo|PHPSESSID=a
+FIN
+        nginx -p "$T" -c "$T/n.conf" -s stop > /dev/null 2>&1
+        for ((i = 0; i < 50; i++)); do [ -e "$T/n.pid" ] || break; sleep 0.1; done
+    done
+)
+if command -v nginx > /dev/null && [ "$(id -u)" = 0 ]; then
+    if r=$(prueba_pais_compartido 2>&1); then
+        si "con una Nginx de verdad y --pais-navegador=compartido, a quien no tiene cookie de la tienda no le cambia el precio el país de su navegador"
+    else
+        no "país compartido: $r"
+    fi
+fi
+
 # S1 (08/12/2026, auditoría): una X-Forwarded-Host del visitante hacía que PrestaShop pintara OTRA tienda y esa página
 # se guardaba para todos. Ningún «location» que pregunte a la tienda deja pasar esas cabeceras, con y sin respaldo.
 prueba_cabeceras_ajenas() (
@@ -2684,6 +3435,32 @@ prueba_multitienda() (
     case "$apagada" in *"id_shop = 3 OR (id_shop IS NULL"*"ORDER BY id_shop IS NULL"*) ;; *) mal "la condición de apagado no es la de la tienda: $apagada" ;; esac
     case "$apagada" in *"SELECT COUNT(*)"*) mal "la condición de apagado cuenta las filas de todas las tiendas: $apagada" ;; esac
     grep -q 'apagada=$(cvd_apagada_tienda)' "$AQUI/piezas/cvd.sh" || mal "la instalación ya no usa la condición de apagado de la tienda"
+    # «reparar» saca la tienda de lo que el instalador dejó escrito para el vigilante, y con ella sus consultas son las mismas:
+    # si no lo fueran, la lista que rehace no coincidiría nunca y la caché se quedaría apagada (22/12/2026).
+    T=$(mktemp -d)
+    trap 'rm -rf "$T"' EXIT
+    CVD_C=cvd_prueba CVD_PAIS=6 CVD_PAIS_ISO=ES filtro=$CVD_F_TIENDA
+    for caso in 'directo directo' 'directo compartido' 'compartido directo' 'compartido compartido'; do
+        CVD_PAIS_NAV=${caso% *} CVD_SIN_IDIOMA=${caso#* }
+        for base in cvd_apagada_tienda cvd_geo_apagada; do
+            CVD_SHOP=3 CVD_F_TIENDA=$filtro
+            printf 'CVD_CLAVE="x"\nCVD_APAGADA_SI="%s"\n' "$(cvd_sql_apagada "$("$base")")" > "$T/env"
+            CVD_SHOP=9 CVD_F_TIENDA=otra
+            cvd_tienda_instalada "$T/env"
+            [ "$CVD_SHOP|$CVD_F_TIENDA" = "3|$filtro" ] || mal "$caso: «reparar» no recuerda la tienda: $CVD_SHOP|$CVD_F_TIENDA"
+            [ "$CVD_PAIS_NAV" != directo ] || grep -qF "$(cvd_sql_distinto "$(cvd_sql_paises)" paises)" "$T/env" ||
+                mal "$caso: los países de «reparar» no son los que compara el vigilante"
+            [ "$CVD_SIN_IDIOMA" != directo ] || grep -qF "$(cvd_sql_distinto "$(cvd_sql_idiomas)" idiomas)" "$T/env" ||
+                mal "$caso: los idiomas de «reparar» no son los que compara el vigilante"
+        done
+    done
+    # Con una sola tienda, o sin fichero, no queda nada de la vez anterior.
+    printf 'CVD_APAGADA_SI="SELECT COUNT(*) FROM x"\n' > "$T/env"
+    for f in "$T/env" "$T/no-existe"; do
+        CVD_SHOP=9 CVD_F_TIENDA=otra
+        cvd_tienda_instalada "$f"
+        [ -z "$CVD_SHOP$CVD_F_TIENDA" ] || mal "con una sola tienda, «reparar» filtra: $CVD_SHOP|$CVD_F_TIENDA"
+    done
 )
 if r=$(prueba_multitienda 2>&1); then
     si "multitienda: con --tienda la configuración sale solo de esa tienda; sin él, igual que antes"
@@ -2796,8 +3573,58 @@ prueba_campanas() (
     printf '<?php $x = $_GET["gclid"];\n' > "$T/tc/modules/a/a.php"
     printf '<?php $x = Tools::getValue("utm_source");\n' > "$T/tc/modules/b/b.php"
     printf '<?php $x = $_REQUEST["fbclid"];\n' > "$T/tc/modules/c/vendor/c.php"
+    CVD_BD=x CVD_P=ps_
     r=$(cvd_lee_campanas "$T/tc")
     [[ "$r" == *modules/a/a.php* && "$r" == *modules/b/b.php* && "$r" != *vendor* ]] || { echo "lectores vistos: «$r»"; exit 1; }
+    # Un módulo que no está activo no corre: su carpeta no manda las visitas de los anuncios a PrestaShop. El tema y los
+    # overrides, sí. «b_1» es «b» con la carpeta cambiada de nombre: PrestaShop tampoco lo carga.
+    mkdir -p "$T/tc/modules/b_1"
+    cp "$T/tc/modules/b/b.php" "$T/tc/modules/b_1/b.php"
+    cp "$T/tc/modules/b/b.php" "$T/tc/override/o.php"
+    cp "$T/tc/modules/b/b.php" "$T/tc/themes/t.php"
+    lee() { cvd_lee_campanas "$T/tc" | sed "s# $T/tc/# #" | LC_ALL=C sort | paste -sd, -; }
+    cvd_leer_tienda() { printf 'a\nb\n'; }
+    r=$(lee)
+    [ "$r" = '-utm_source modules/b_1/b.php,gclid modules/a/a.php,utm_source modules/b/b.php,utm_source override/o.php,utm_source themes/t.php' ] ||
+        { echo "con a y b activos: «$r»"; exit 1; }
+    cvd_leer_tienda() { return 1; }
+    [[ "$(lee)" == gclid\ modules/a/a.php* ]] || { echo "sin poder leer los módulos, no cuentan todos"; exit 1; }
+    # Dos en la misma línea y una detrás de otra dentro de la misma llamada: se ven las dos.
+    printf '<?php $x = [$_GET["gclid"], $_GET["ttclid"]]; $y = Tools::getValue("epik", "utm_id");\n' > "$T/tc/modules/a/a.php"
+    r=$(lee)
+    for e in gclid ttclid epik utm_id; do [[ ",$r," == *",$e modules/a/a.php,"* ]] || { echo "no ve $e: «$r»"; exit 1; }; done
+    # Un PHP con un byte nulo o con letras que no son UTF-8 se lee igual.
+    printf '<?php /* a\361o */ $k = "\000"; $x = $_GET["gclid"];\n' > "$T/tc/modules/a/a.php"
+    [[ ",$(lee)," == *",gclid modules/a/a.php,"* ]] || { echo "un PHP con un byte nulo se escapa: «$(lee)»"; exit 1; }
+    printf '<?php $x = $_GET["gclid"];\n' > "$T/tc/modules/a/a.php"
+    # Qué se decide con eso y qué se avisa.
+    aviso() { printf '%s\n' "$*" >> "$T/avisos"; }
+    decide() { : > "$T/avisos"; CVD_CAMPANAS=x CVD_CAMPANAS_PHP=x; cvd_decide_campanas "$T/tc"; r="$CVD_CAMPANAS $CVD_CAMPANAS_PHP"; }
+    cvd_leer_tienda() { printf 'a\n'; }
+    decide
+    [ "$r" = 'directas ' ] && grep -F 'modules/a/a.php' "$T/avisos" > /dev/null || { echo "con gclid leído: «$r»"; exit 1; }
+    rm "$T/tc/override/o.php" "$T/tc/themes/t.php"
+    cvd_leer_tienda() { printf 'otro\n'; }
+    decide
+    [ "$r" = 'compartidas ' ] || { echo "sin nadie activo que las lea: «$r»"; exit 1; }
+    [ "$(wc -l < "$T/avisos")" = 1 ] && grep -F 'campaña: a b b_1. ' "$T/avisos" > /dev/null || { echo "no avisa de los módulos parados: $(cat "$T/avisos")"; exit 1; }
+    # 22/12/2026: cvd quitaba ttclid y epik sin mirar si alguien las lee. Las lee su módulo: van directas esas visitas.
+    mkdir -p "$T/tc/modules/tik" "$T/tc/modules/pin"
+    printf '<?php if (Tools::getIsset("ttclid")) { $c = Tools::getValue("ttclid"); }\n' > "$T/tc/modules/tik/tik.php"
+    printf "<?php \$c = \$request->query->get('epik');\n" > "$T/tc/modules/pin/pin.php"
+    cvd_leer_tienda() { printf 'tik\npin\n'; }
+    decide
+    [ "$r" = 'compartidas |epik=|ttclid=' ] && grep -F 'traen epik ttclid van' "$T/avisos" > /dev/null || { echo "con TikTok y Pinterest activos: «$r»"; exit 1; }
+    cvd_leer_tienda() { printf 'tik\npin\na\n'; }
+    decide
+    [ "$r" = 'directas ' ] || { echo "con TikTok y un lector de gclid: «$r»"; exit 1; }
+    # Toda etiqueta que quita cvd.js se busca antes en el PHP: la que falte se perdería sin que nadie avise.
+    quita=$(sed -n 's/^const CAMPANA = \/^(\(.*\))(=|\$)|.*/\1/p' "$PLANTILLAS/cvd.js" | tr '|' '\n' | LC_ALL=C sort)
+    busca=$(tr '|' '\n' <<< "$CVD_CAMPANAS_GENERALES|$CVD_CAMPANAS_DE_UNA" | LC_ALL=C sort)
+    [ -n "$quita" ] && [ "$quita" = "$busca" ] ||
+        { echo "cvd.js quita y el instalador no busca, o al revés: $(diff <(echo "$quita") <(echo "$busca") | grep '^[<>]' | paste -sd' ' -)"; exit 1; }
+    grep -F "'') cvd_decide_campanas \"\$(op raiz)\" ;;" "$AQUI/piezas/cvd.sh" > /dev/null || { echo "la decisión no se usa al instalar"; exit 1; }
+    grep -F '[CAMPANAS_PHP]="${CVD_CAMPANAS_PHP:-}")' "$AQUI/piezas/cvd.sh" > /dev/null || { echo "lo decidido no llega a cvd.js"; exit 1; }
     CVD_CONFIG_IGNORAR='^MIA$'
     r=$(cvd_guarda_config INSERT)
     [[ "$r" == *'WAF_GEO_'* && "$r" == *'|^MIA$'* ]] || { echo "guarda: $r"; exit 1; }
@@ -2826,7 +3653,7 @@ prueba_plesk_modulos() (
     lista=$(cvd_excluidas)
     for t in ecom_shield_log ecom_statsbots ecomsec_log ecom_centinela_rum ecom_centinela_limite ecom_checkmd5_alert \
         ecom_abc_event ecom_passkey_session psgdpr_log opc_customer_address ecom_wa_log ecom_secureps_event \
-        offers_worten_ecom_orders customized_data image_bck; do
+        offers_worten_ecom_orders customized_data image_bck datalayer_meta_view ecom_rrssfeed_fp; do
         printf '%s\n' "$lista" | grep -x "$t" > /dev/null || { echo "la tabla $t de un módulo propio no está excluida"; exit 1; }
     done
     for t in product product_shop stock_available specific_price cart_rule configuration category_product \
@@ -2835,10 +3662,12 @@ prueba_plesk_modulos() (
     done
     for c in ECOM_SEARCH_SEM_CURSOR LENGOW_LAST_IMPORT_CRON ECOMSEC_LAST_PURGE GMARTOS_LAST_PING_x ECOMCENTINELA_FOTO \
         ECOM_MAG_POOL_LOCK_77 ECOMCHECKMD5_CRITLIST_TS ECOMSEOCONNECT_TEMA SEQURA_AUTOCRON_NEXT op_zohocrm_time \
-        update_adminmenu update_dboptimization update_masscarrier PS_ACCOUNTS_SHOP_STATUS; do
+        update_adminmenu update_dboptimization update_masscarrier PS_ACCOUNTS_SHOP_STATUS RRSSFEED_PASS_UNTIL \
+        RRSSFEED_LAST_PASS RRSSFEED_SWEEP RRSSFEED_LAST_DELCHK RRSSFEED_LAST_PRUNE ECOMCHECKMD5_OVERRIDE_PASS_TS; do
         printf '%s\n' "$c" | grep -E "$CVD_CONFIG_SIEMPRE" > /dev/null || { echo "la clave $c renueva la caché"; exit 1; }
     done
-    for c in PS_SHOP_ENABLE PS_SHOP_NAME ECOM_ASISTENTE_PERFIL ECOM_SEARCH_SEM_CURSOR_X STSN_FAVICON_UPDATE_TIME; do
+    for c in PS_SHOP_ENABLE PS_SHOP_NAME ECOM_ASISTENTE_PERFIL ECOM_SEARCH_SEM_CURSOR_X STSN_FAVICON_UPDATE_TIME \
+        RRSSFEED_TITULO ECOMCHECKMD5_OVERRIDE; do
         ! printf '%s\n' "$c" | grep -E "$CVD_CONFIG_SIEMPRE" > /dev/null || { echo "la clave $c no renovaría la caché"; exit 1; }
     done
     [[ "$CVD_CONFIG_SIEMPRE" == *'ECOMCENTINELA_FOTO'* ]] || { echo "la foto de ecom_centinela renueva la caché"; exit 1; }

@@ -30,10 +30,13 @@ const COOKIES_DIRECTAS = /(^|;)\s*(@COOKIES@)=/;
 
 // Etiquetas de campaña (anuncios y boletines) que solo lee el navegador: con «compartidas» se quitan de la dirección que
 // usa la copia y de la que llega a PrestaShop, así la copia no lleva las de nadie; el navegador las sigue viendo. Las
-// que lee PHP (mailchimppro: mc_cid, mc_eid, utm_source=mailchimp) dejan la visita entera como llegó, es decir, directa.
+// que lee PHP (mailchimppro: mc_cid, mc_eid, utm_source=mailchimp; y las de una sola plataforma que el instalador ha visto
+// leer a un módulo activo) dejan la visita entera como llegó, es decir, directa. Toda etiqueta que se añada aquí va también
+// en CVD_CAMPANAS_GENERALES o CVD_CAMPANAS_DE_UNA (piezas/cvd.sh), que es donde se busca si alguien la lee.
+// Pinterest pone dos: epik (el clic) y pp=0 o pp=1 (anuncio, o visita que viene de uno guardado).
 const CAMPANAS = '@CAMPANAS@' !== 'directas';
-const CAMPANA = /^(gclid|gbraid|wbraid|gclsrc|gad_source|gad_campaignid|dclid|fbclid|msclkid|ttclid|twclid|srsltid|_gl|utm_[a-z_]+)(=|$)/;
-const CAMPANA_DE_PHP = /^(mc_cid=|mc_eid=|utm_source=mailchimp$)/;
+const CAMPANA = /^(gclid|gbraid|wbraid|gclsrc|gad_source|gad_campaignid|dclid|fbclid|msclkid|ttclid|twclid|srsltid|epik|_gl|utm_[a-z_]+)(=|$)|^pp=[01]$/;
+const CAMPANA_DE_PHP = /^(mc_cid=|mc_eid=|utm_source=mailchimp$@CAMPANAS_PHP@)/;
 const ESCAPE = /%[0-9a-fA-F]{2}/g;
 const mayusculas = (e) => e.toUpperCase();
 
@@ -142,7 +145,8 @@ function cubo(r) {
     return zona().get('c' + (Number(m[1]) % CUBOS)) || '';
 }
 
-// 0: este visitante puede usar la copia compartida. 1: va directo a PrestaShop.
+// 0: este visitante puede usar la copia compartida. 1: va directo a PrestaShop. 2: puede usarla y, además, el país de su
+// navegador ya no cuenta, porque PrestaShop solo lo mira en la primera visita.
 // Sin cookie de PrestaShop, 0. Con ella, solo si la tienda lo ha marcado como anónimo (cookie cvd_p, que pone
 // marca.php): la marca lleva la huella de la cookie de PrestaShop de ese momento, así que en cuanto la cookie cambia
 // (entrar, llenar el carrito) una marca antigua deja de valer.
@@ -170,8 +174,8 @@ function personal(r) {
             tienda.push(t.slice(igual + 1));
         }
     }
-    // «c»: invitado con carrito; solo se comparte si la instalación lo pidió (--carrito-compartido=si).
-    if (!/^[0-9a-f]{16}[do]c?$/.test(marca) || (marca.length > 17 && !CARRITO)) {
+    // «c» al final: invitado con carrito; solo se comparte si la instalación lo pidió (--carrito-compartido=si).
+    if (!/^[0-9a-f]{16}[do]p?c?$/.test(marca) || (marca.endsWith('c') && !CARRITO)) {
         return '1';
     }
     // «o»: la cookie guarda un idioma que no es el de la tienda.
@@ -180,7 +184,7 @@ function personal(r) {
     }
     for (let i = 0; i < tienda.length; i++) {
         if (crypto.createHash('md5').update(tienda[i]).digest('hex').slice(0, 16) === marca.slice(0, 16)) {
-            return '0';
+            return marca[17] === 'p' ? '2' : '0';
         }
     }
     return '1';

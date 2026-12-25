@@ -114,6 +114,11 @@ location / {
 }
 ```
 
+En ese mismo `server`, si no están, `http2 on;` y `keepalive_timeout 300s;`: con la conexión abierta, la página siguiente
+empieza a llegar en un viaje de red en vez de en tres (medido: 45-49 ms en vez de 226). `http2 on;` es de Nginx 1.25.1 en
+adelante (`nginx -v`). Con uno anterior, como el 1.22 de Debian 12 o el 1.24 de Ubuntu 24.04, se añade `http2` a los `listen`
+que ya hay: `listen 443 ssl http2;`.
+
 Después, `sudo nginx -t && sudo systemctl reload nginx`.
 
 ### Comprobar que funciona

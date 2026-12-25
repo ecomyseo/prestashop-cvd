@@ -51,6 +51,7 @@ return 502. On cPanel, the public server change is the file added under `/etc/ng
 |---|---|---|
 | `cvd-vigilante-tienda.service` | Watcher: reads the data version and gives it to Nginx | Cache turns off; shop keeps working |
 | `cvd-disparadores-tienda.path` | Restores triggers when a new table appears | Repair has to be run by hand |
+| `cvd-revisar-tienda.timer` | Every 5 minutes: checks that PHP still loads the visitor marker (puts it back if a panel removed it) and that pages are served from cache | After a panel update, product pages silently stop being cached |
 | `cvd-optimizador-tienda.service` | Optimizes each page before it is stored | Pages are served unoptimized |
 | `cvd-webp-tienda.service` | Converts images to WebP | Images are served as they are |
 | `cvd-calentador-tienda.service` | Cache warmer for the most visited pages | More visits wait for PrestaShop |
@@ -91,6 +92,8 @@ shop table. No PrestaShop file is modified.
 | **502 only when logging in** (`upstream sent too big header`) | The `proxy_buffer_size` and `proxy_buffers` lines are missing in the public server (see the README) |
 | **A change does not show** | Wait 3 minutes (previous copy, `--respaldo`). If a template file was edited by hand, clear the PrestaShop cache. If it persists, switch the cache off (section 2) and compare |
 | **Nothing gets cached** | With the command below: `X-Ps-Borde: directa` = that request cannot be cached; always `MISS` = the shop is not answering 200 (usually `X-Forwarded-Proto` is missing); no `X-Cvd` = check the watcher log |
+| **Product pages are slow but the home page is not** (after a panel update or a PHP version change) | The panel removed the visitor marker from the PHP-FPM pool. It is put back within 5 minutes; by hand: `bash /opt/optimizar/instalar/optimizar.sh revisar cvd --nombre=tienda`. If the unit fails, the reason is in `journalctl -u cvd-revisar-tienda` |
+| **Pages are slow now and then, and fast when reloaded** | `journalctl -u cvd-vigilante-tienda \| grep 'sin latido'`: each line is a spell when the watcher could not signal Nginx and visits went straight to PrestaShop. The machine or MariaDB is overloaded; `autocomprobación en … ms`, in the same log, shows how long its own check takes |
 | **It switched off after installing a module** | Expected, and it repairs itself. By hand: `bash /opt/optimizar/instalar/optimizar.sh reparar cvd --nombre=tienda` |
 | **Off while the shop is in maintenance mode** | Expected. It switches back on when the shop opens |
 | **Header cart shows empty** | The theme does not support the shared cart: reinstall with `--carrito-compartido=no` |

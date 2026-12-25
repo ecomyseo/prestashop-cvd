@@ -1,0 +1,11 @@
+# Generado por optimizar.sh (pieza red). Para quitarlo: optimizar.sh quitar red
+[Unit]
+Description=optimizar: ventana TCP inicial, cada 5 minutos
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

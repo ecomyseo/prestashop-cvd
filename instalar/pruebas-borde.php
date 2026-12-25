@@ -35,6 +35,25 @@ if (!preg_match('/^map "([^"]*):\$request_method" \$cvd_@N@_cacheable \{\n(.*?)^
     if ($v[1] !== $esperadas) {
         falla('el mapa de lo que se cachea no mira lo que tiene que mirar: ' . implode(' ', $v[1]));
     }
+    // La única excepción: a quien ya tiene el país decidido (cookie = 2) le da igual el que pida su navegador (otro).
+    preg_match_all('/^\s*"~([^"]+)"\s+1;/m', $m[2], $r);
+    if (count($r[1]) !== 1) {
+        falla('expresiones que se cachean: ' . implode(' ', $r[1]));
+    } else {
+        $sitio = array_flip($esperadas);
+        for ($i = 0; $i < 3 ** count($esperadas); ++$i) {
+            $clave = str_pad(base_convert((string) $i, 10, 3), count($esperadas), '0', STR_PAD_LEFT);
+            $vale = $clave[$sitio['cookie']] === '2' && strpos('01', $clave[$sitio['otro']]) !== false
+                && strrev(substr_replace(strrev(substr_replace($clave, '0', $sitio['cookie'], 1)), '0', count($esperadas) - 1 - $sitio['otro'], 1))
+                    === '11' . str_repeat('0', count($esperadas) - 2);
+            foreach (['GET' => $vale, 'HEAD' => $vale, 'POST' => false] as $metodo => $toca) {
+                if ((bool) preg_match('/' . $r[1][0] . '/', $clave . ':' . $metodo) !== $toca) {
+                    falla("con el país decidido, $clave:$metodo " . ($toca ? 'tenía que usar la copia' : 'no puede usar la copia'));
+                    break 2;
+                }
+            }
+        }
+    }
     preg_match_all('/^\s*"(\d+):([A-Z]+)"\s+1;/m', $m[2], $k);
     if ($k[2] !== ['GET', 'HEAD'] || array_unique($k[1]) !== ['11' . str_repeat('0', count($esperadas) - 2)]) {
         falla('claves que se cachean: ' . implode(' ', $k[1]) . ' ' . implode(' ', $k[2]));
@@ -76,6 +95,30 @@ if (!preg_match('/^\s*default 0;\n\s*"" @FUERA@;/m', bloque($conf, '$cvd_@N@_sin
 }
 
 // 3. El país por el idioma del navegador: la expresión del borde saca lo mismo que la del núcleo de PrestaShop.
+// Con --pais-navegador=compartido, a PrestaShop no le llega el idioma del navegador de quien todavía no tiene cookie de la
+// tienda (22/12/2026: desde la copia, elegir talla le contestaba con el precio sin IVA de su país). Nadie más lo pierde.
+if (!preg_match('/^map "@PAIS_NAV@:\$cvd_@N@_sinidioma:\$http_cookie" \$cvd_@N@_idioma_php \{$/m', $conf)) {
+    falla('el idioma que recibe PrestaShop no mira la opción, la dirección y las cookies');
+}
+if (!preg_match('/^    location @cvd_@N@_directa \{\n(?:(?!    \}).*\n)*        proxy_set_header Accept-Language \$cvd_@N@_idioma_php;$/m', $conf)
+    || substr_count($conf, '$cvd_@N@_idioma_php;') !== 1) {
+    falla('el idioma del navegador tiene que mirarse en lo que va directo, y solo ahí');
+}
+$reglas = bloque($conf, '$cvd_@N@_idioma_php');
+if (!preg_match('/^\s*default \$http_accept_language;$/m', $reglas) || preg_match_all('/^\s*"~(.*)" "";$/m', $reglas, $r) !== 1) {
+    falla('el idioma del navegador tiene que llegar por defecto y quitarse con una sola regla');
+} else {
+    foreach ([
+        'compartido:0:' => true, 'compartido:0:PHPSESSID=a; cvd_p=1' => true, 'compartido:0:otra=PrestaShop' => true,
+        'compartido:0:PrestaShop-0a1b=x' => false, 'compartido:0:PHPSESSID=a; PrestaShop-0a1b=x; cvd_p=1' => false,
+        'compartido:1:' => false, 'compartido:1:PrestaShop-0a1b=x' => false,
+        'directo:0:' => false, 'directo:1:' => false, 'directo:0:PrestaShop-0a1b=x' => false,
+    ] as $valor => $quita) {
+        if ((preg_match('#' . $r[1][0] . '#', $valor) === 1) !== $quita) {
+            falla("con «{$valor}», a PrestaShop " . ($quita ? 'no le puede llegar' : 'le tiene que llegar') . ' el idioma del navegador');
+        }
+    }
+}
 if (!preg_match('/^\s*"~(.*)" \$cvd_@N@_na;/m', bloque($conf, '$cvd_@N@_nav'), $m)) {
     falla('no encuentro la expresión del idioma del navegador');
 } else {
@@ -143,8 +186,34 @@ if ($desde === false || !preg_match('/^    location \/ \{\n(.*?)^    \}/ms', sub
 if (substr_count($conf, 'proxy_set_header X-Cvd-Copia "";') !== 3) {
     falla('las dos ubicaciones de ficheros y la directa tienen que vaciar X-Cvd-Copia');
 }
-if (!preg_match('/^    location @cvd_@N@_directa \{\n(?:\s*#[^\n]*\n)*\s*if \(\$http_sec_purpose ~\* "prefetch"\) \{\n\s*return 503;/m', $conf)) {
+if (!preg_match('/^    location @cvd_@N@_directa \{\n(?:\s*#[^\n]*\n)*\s*if \(\$cvd_@N@_precarga\) \{\n\s*return 503;/m', $conf)) {
     falla('una precarga que cae en las visitas directas tiene que rechazarse');
+}
+if (!preg_match('/^    location \/ \{\n\s*if \(\$cvd_@N@_precarga_mala\) \{\n\s*return 503;/m', $conf)) {
+    falla('una precarga que tendría que ir a PrestaShop tiene que rechazarse');
+}
+if (!preg_match('/^map "\$cvd_@N@_directa\$cvd_@N@_precarga" \$cvd_@N@_precarga_mala \{\n    default 0;\n    "11" 1;\n\}$/m', $conf)) {
+    falla('solo se rechaza la precarga que además iría directa');
+}
+// Lo que pide una página ya pintada por adelantado no es una precarga (22/12/2026: el cartel de una portada, un fichero sin
+// extensión, recibía un 503). Las páginas y las consultas, sí. Nginx se queda con la primera expresión que casa.
+preg_match_all('/^\s*"~\*(.*)" ([01]);/m', bloque($conf, '$cvd_@N@_precarga'), $r, PREG_SET_ORDER);
+foreach ([
+    'document:prefetch;prerender' => 1, 'document:prefetch' => 1, 'empty:prefetch' => 1, 'empty:prefetch;prerender' => 1,
+    'iframe:prefetch;prerender' => 1, 'image:prefetch' => 1, ':prefetch' => 1, ':prefetch;prerender' => 1,
+    'image:prefetch;prerender' => 0, 'script:prefetch;prerender' => 0, 'style:prefetch;prerender' => 0, 'font:prefetch;prerender' => 0,
+    'video:prefetch; prerender' => 0, 'image:' => 0, 'document:' => 0, 'empty:' => 0, ':' => 0,
+] as $valor => $es) {
+    $sale = 0;
+    foreach ($r as $regla) {
+        if (preg_match('#' . $regla[1] . '#i', (string) $valor) === 1) {
+            $sale = (int) $regla[2];
+            break;
+        }
+    }
+    if ($sale !== $es) {
+        falla("precarga con «{$valor}»: sale {$sale} y tenía que salir {$es}");
+    }
 }
 
 // 6. Robots, asistentes y quien pide texto o datos no reciben la copia hecha para un navegador.

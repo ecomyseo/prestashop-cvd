@@ -10,6 +10,9 @@ Environment=CVD_ORIGEN=@ORIGEN@
 Environment=CVD_HOST=@HOST@
 Environment=CVD_ESCUCHA=@WEBP@
 Environment=CVD_WEBP_CALIDAD=@CALIDAD@
+# Una sola zona de memoria para todos los hilos, y las fotos grandes se devuelven al sistema en cuanto se convierten.
+Environment=MALLOC_ARENA_MAX=1
+Environment=MALLOC_MMAP_THRESHOLD_=131072
 ExecStart=@PYTHON@ -I @CONVERSOR@
 Restart=always
 RestartSec=1

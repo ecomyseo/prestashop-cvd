@@ -110,14 +110,43 @@ function registro(string $mensaje): void
     fwrite(STDERR, date('Y-m-d H:i:s') . ' ' . $mensaje . "\n");
 }
 
+/**
+ * La sesión de MariaDB del vigilante. La autocomprobación cruza el diccionario entero de la máquina, con las tablas de
+ * todas sus webs: con la unión de siempre (por bloques) tardaba 2-4 s en un servidor pequeño, y con más de 3 s sin latido
+ * el borde se apaga (22/12/2026: 460 apagones al día en una tienda). Por tabla de dispersión hace lo mismo en 20 veces
+ * menos. Si esa base de datos no tiene la opción, se sigue como antes.
+ */
+function prepararSesion(PDO $pdo): void
+{
+    // Sin esto GROUP_CONCAT corta en 1024 caracteres y la huella del diccionario no vería las tablas del final.
+    $pdo->exec('SET SESSION group_concat_max_len = 16777216');
+    try {
+        $pdo->exec('SET SESSION join_cache_level = 4');
+    } catch (PDOException $e) {
+        registro('sin unión por dispersión (' . $e->getMessage() . '): la autocomprobación irá más lenta');
+    }
+}
+
+/**
+ * Lo que se apunta si entre dos latidos han pasado más de 3 s: el borde ha estado apagado ese rato y las visitas han ido
+ * directas a la tienda. Vacío si no ha pasado. $previo: cuándo salió el latido anterior (0: no lo había).
+ */
+function huecoDeLatido(float $previo, float $ahora): string
+{
+    if ($previo <= 0.0 || $ahora - $previo <= 3.0) {
+        return '';
+    }
+
+    return sprintf('AVISO: %.1f s sin latido; ese rato el borde ha estado apagado (máquina o MariaDB muy cargadas)', $ahora - $previo);
+}
+
 function conectar(array $cfg): PDO
 {
     $pdo = new PDO($cfg['dsn'], $cfg['usuario'], $cfg['clave'], [
         PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_EMULATE_PREPARES => false,
     ]);
-    // Sin esto GROUP_CONCAT corta en 1024 caracteres y la huella del diccionario no vería las tablas del final.
-    $pdo->exec('SET SESSION group_concat_max_len = 16777216');
+    prepararSesion($pdo);
     if ($cfg['prestashop']) {
         // Las fechas de los precios especiales están en la hora de la tienda.
         $consulta = $pdo->prepare('SELECT value FROM `' . $cfg['tienda'] . '`.`' . $cfg['prefijo'] . 'configuration`
@@ -657,6 +686,8 @@ $tablas = '';
 $eco = null;
 $agrupado = ['pendiente' => [], 'ultima' => 0.0, 'suelto' => false];
 $ultimoLatido = 0.0;
+// Cuándo recibió Nginx de verdad el último latido (0: apagado a propósito o sin empezar).
+$latidoDado = 0.0;
 $ultimaRevision = 0.0;
 $ultimoDiccionario = 0.0;
 $medida = false;
@@ -854,11 +885,20 @@ while (true) {
             $sello = $sello === '' ? '' : '&f=' . $sello;
             if ($ahora - $ultimoLatido >= 1.0 && nginx($cfg, '/v?v=' . $version . '&m=' . $porQue . $sello)) {
                 $ultimoLatido = $ahora;
+                $momento = microtime(true);
+                $hueco = huecoDeLatido($latidoDado, $momento);
+                if ($hueco !== '') {
+                    registro($hueco);
+                }
+                $latidoDado = $momento;
             }
+        } else {
+            $latidoDado = 0.0;
         }
     } catch (Throwable $e) {
         registro('fallo: ' . $e->getMessage());
         $pdo = null;
+        $latidoDado = 0.0;
         if ($sano) {
             $apagada = nginx($cfg, '/apagar');
         }

@@ -16,7 +16,11 @@ Environment=CVD_OPT_TRAS_PINTADO=@OPT_TRAS@
 Environment=CVD_OPT_PRERENDER=@OPT_PRERENDER@
 # Mejoras de carga del 12/12: 1 solo tras validarlas en la tienda (se cambia con un «drop-in» de systemd).
 Environment=CVD_OPT_CARGA=0
+Environment=CVD_OPT_GUION=@OPT_GUION@
 Environment=CVD_OPT_PROCESOS=@OPT_PROCESOS@
+# Una sola zona de memoria para todos los hilos: con una por hilo, cada proceso guardaba 3-5 veces lo que necesita y
+# llegaba a MemoryMax (22/12/2026: 27 muertes en 14 días en una tienda). La velocidad es la misma.
+Environment=MALLOC_ARENA_MAX=1
 ExecStart=@PYTHON@ -I @PROGRAMA@
 Restart=always
 RestartSec=1

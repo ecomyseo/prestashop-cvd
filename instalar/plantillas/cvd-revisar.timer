@@ -1,0 +1,11 @@
+[Unit]
+Description=Revisión de cvd «@N@» cada 5 minutos
+Documentation=file://@DOC@
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

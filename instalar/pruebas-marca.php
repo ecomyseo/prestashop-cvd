@@ -45,6 +45,19 @@ $contexto = function (array $cookie = [], $cliente = 0, $moneda = 1, $idioma = 1
 };
 $sale = ['Set-Cookie: ' . $nombre . '=abc; expires=Thu, 01 Jan 2099 00:00:00 GMT; path=/'];
 $huella = substr(md5('abc'), 0, 16);
+// La cookie de PrestaShop: «_modified» dice si lo que tiene en memoria aún no ha salido hacia el navegador.
+class CvdCookieDePega
+{
+    protected $_modified;
+    public $id_currency;
+    public $id_cart = 0;
+
+    public function __construct($moneda, $modificada)
+    {
+        $this->id_currency = $moneda;
+        $this->_modified = $modificada;
+    }
+}
 
 comprobar('sin cookie de PrestaShop no se pone nada', cvd_marca_visitante($contexto(), $nombre, [], 'otra=1', $sinLineas, $conf), null);
 comprobar('cookie borrada', cvd_marca_visitante($contexto(), $nombre, ['Set-Cookie: ' . $nombre . '=deleted; path=/'], '', $sinLineas, $conf), null);
@@ -59,6 +72,19 @@ comprobar('otra moneda en la cookie', cvd_marca_visitante($contexto(['id_currenc
 comprobar('otro país (detectado o elegido)', cvd_marca_visitante($contexto([], 0, 1, 1, 8), $nombre, $sale, '', $sinLineas, $conf), '1');
 comprobar('carrito con productos', cvd_marca_visitante($contexto(['id_cart' => 7]), $nombre, $sale, '', $conLineas, $conf), '1');
 comprobar('carrito vacío', cvd_marca_visitante($contexto(['id_cart' => 8]), $nombre, $sale, '', $conLineas, $conf), $huella . 'd');
+// El país del navegador: PrestaShop deja de mirarlo cuando su cookie lleva moneda.
+$conMoneda = function ($moneda, $modificada, $idioma = 1, $pais = 6) use ($contexto, $nombre, $sale, $sinLineas, $conf) {
+    $ctx = $contexto([], 0, 1, $idioma, $pais);
+    $ctx->cookie = new CvdCookieDePega($moneda, $modificada);
+
+    return cvd_marca_visitante($ctx, $nombre, $sale, '', $sinLineas, $conf);
+};
+comprobar('con moneda en la cookie enviada, el país está decidido', $conMoneda(1, false), $huella . 'dp');
+comprobar('también en otro idioma', $conMoneda(1, false, 2), $huella . 'op');
+comprobar('sin moneda aún puede elegirlo el navegador', $conMoneda(null, false), $huella . 'd');
+comprobar('la moneda que aún no ha salido hacia el navegador no cuenta', $conMoneda(1, true), $huella . 'd');
+comprobar('una cookie sin ese dato no cuenta', cvd_marca_visitante($contexto(['id_currency' => 1]), $nombre, $sale, '', $sinLineas, $conf), $huella . 'd');
+comprobar('en la visita en que el navegador pone otro país va directo', $conMoneda(1, false, 1, 8), '1');
 // El grupo de precios del visitante: un módulo puede cambiárselo a quien no tiene cuenta.
 $conGrupo = function ($grupo) use ($contexto) {
     $ctx = $contexto();
@@ -94,11 +120,17 @@ comprobar('compartible y sin líneas: sin «c»', $conCarro($contexto(['id_cart'
 comprobar('compartible pero identificado', $conCarro($contexto(['id_cart' => 7], 5), $vale, $conLineas), '1');
 comprobar('compartible pero en otra moneda', $conCarro($contexto(['id_cart' => 7], 0, 2), $vale, $conLineas), '1');
 comprobar('compartible pero de otro país', $conCarro($contexto(['id_cart' => 7], 0, 1, 1, 8), $vale, $conLineas), '1');
+$ctx = $contexto();
+$ctx->cookie = new CvdCookieDePega(1, false);
+$ctx->cookie->id_cart = 7;
+comprobar('compartible y con el país decidido: «p» y detrás «c»', $conCarro($ctx, $vale, $conLineas), $huella . 'dpc');
 
 $galleta = 'Set-Cookie: cvd_c=1; Path=/; Max-Age=604800; SameSite=Lax';
 $borrada = 'Set-Cookie: cvd_c=; Path=/; Max-Age=0; SameSite=Lax';
 comprobar('cvd_c: con carrito se pone', cvd_cookie_carro($huella . 'dc', '', false), $galleta);
 comprobar('cvd_c: por https lleva Secure', cvd_cookie_carro($huella . 'oc', '', true), $galleta . '; Secure');
+comprobar('cvd_c: con el país decidido y con carrito se pone', cvd_cookie_carro($huella . 'dpc', '', false), $galleta);
+comprobar('cvd_c: con el país decidido y sin carrito, no', cvd_cookie_carro($huella . 'dp', 'cvd_c=1', false), $borrada);
 comprobar('cvd_c: sin carrito se borra la que llega', cvd_cookie_carro($huella . 'd', 'a=1; cvd_c=1', false), $borrada);
 comprobar('cvd_c: al identificarse se borra', cvd_cookie_carro('1', 'cvd_c=1', true), $borrada . '; Secure');
 comprobar('cvd_c: sin carrito y sin ella no se manda nada', cvd_cookie_carro($huella . 'd', 'xcvd_c=1', false), null);

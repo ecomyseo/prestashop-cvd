@@ -9,7 +9,7 @@ $codigo = (string) file_get_contents($origen);
 $mal = 0;
 
 $funciones = "<?php\n\ndeclare(strict_types=1);\n\n";
-foreach (['condicionDeApagado', 'redesAlDia', 'catalogo', 'claseDeTabla', 'grupoAjeno', 'agrupar', 'nginx', 'firma', 'centinela', 'contadorPrecios', 'revisarCalendario', 'avisarCubos', 'rastrear', 'selloFicheros'] as $nombre) {
+foreach (['condicionDeApagado', 'redesAlDia', 'catalogo', 'claseDeTabla', 'grupoAjeno', 'agrupar', 'nginx', 'firma', 'centinela', 'contadorPrecios', 'revisarCalendario', 'avisarCubos', 'rastrear', 'selloFicheros', 'prepararSesion', 'huecoDeLatido'] as $nombre) {
     if (!preg_match('/^function ' . $nombre . '\(.*?^\}\R/ms', $codigo, $m)) {
         fwrite(STDERR, "no encuentro la función $nombre en $origen\n");
         exit(1);
@@ -21,7 +21,7 @@ if (!preg_match('/^const CUBOS_MAX = [0-9]+;/m', $codigo, $m)) {
     exit(1);
 }
 $funciones .= $m[0] . "\n";
-$funciones .= "function registro(string \$texto): void\n{\n}\n";
+$funciones .= "function registro(string \$texto): void\n{\n    \$GLOBALS['apuntado'][] = \$texto;\n}\n";
 $carpeta = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'cvd-vigilante-' . bin2hex(random_bytes(6));
 mkdir($carpeta, 0700);
 file_put_contents($carpeta . '/funciones.php', $funciones);
@@ -41,6 +41,61 @@ foreach ([
 }
 if (strpos($codigo, "\$faltan[] = \$tabla . '(' . \$n . ', ' . claseDeTabla(\$tabla) . ')';") === false) {
     echo "revisar() no dice a qué se parece la tabla que falta\n";
+    ++$mal;
+}
+
+// La autocomprobación no puede dejar al borde sin latido (22/12/2026: 460 apagones al día en una tienda): la sesión pide
+// la unión por dispersión, y una base de datos que no la tenga no impide vigilar.
+class SesionDePega extends PDO
+{
+    /** @var string[] */
+    public $ordenes = [];
+    /** @var string */
+    private $sin;
+
+    public function __construct(string $sin)
+    {
+        $this->sin = $sin;
+    }
+
+    #[ReturnTypeWillChange]
+    public function exec($orden)
+    {
+        if ($this->sin !== '' && strpos($orden, $this->sin) !== false) {
+            throw new PDOException('Unknown system variable');
+        }
+        $this->ordenes[] = $orden;
+
+        return 0;
+    }
+}
+$sesion = new SesionDePega('');
+prepararSesion($sesion);
+if ($sesion->ordenes !== ['SET SESSION group_concat_max_len = 16777216', 'SET SESSION join_cache_level = 4']) {
+    echo 'la sesión no se prepara: ' . implode('; ', $sesion->ordenes) . "\n";
+    ++$mal;
+}
+$apuntado = [];
+$sesion = new SesionDePega('join_cache_level');
+prepararSesion($sesion);
+if (count($sesion->ordenes) !== 1 || count($apuntado) !== 1) {
+    echo "sin la unión por dispersión tiene que seguir y decirlo\n";
+    ++$mal;
+}
+if (!preg_match('/^function conectar\(.*?^\}\R/ms', $codigo, $m) || strpos($m[0], 'prepararSesion($pdo);') === false) {
+    echo "conectar() no prepara la sesión\n";
+    ++$mal;
+}
+// Y si aun así pasa, se dice: sin latido más de 3 s, con el vigilante en marcha.
+foreach ([[0.0, 100.0, false], [100.0, 101.2, false], [100.0, 103.0, false], [100.0, 104.5, true]] as [$previo, $ahora, $avisa]) {
+    if ((huecoDeLatido($previo, $ahora) !== '') !== $avisa) {
+        echo "hueco de latido de $previo a $ahora: " . ($avisa ? 'no lo dice' : 'avisa sin motivo') . "\n";
+        ++$mal;
+    }
+}
+if (strpos($codigo, '$hueco = huecoDeLatido($latidoDado, $momento);') === false
+    || substr_count($codigo, '$latidoDado = 0.0;') !== 3 || strpos($codigo, '$latidoDado = $momento;') === false) {
+    echo "el bucle no apunta los huecos de latido\n";
     ++$mal;
 }
 

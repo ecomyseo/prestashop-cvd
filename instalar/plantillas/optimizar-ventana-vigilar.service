@@ -1,0 +1,9 @@
+# Generado por optimizar.sh (pieza red). Para quitarlo: optimizar.sh quitar red
+[Unit]
+Description=optimizar: repone la ventana TCP inicial en las rutas por defecto que la hayan perdido
+After=optimizar-ventana-inicial.service
+
+[Service]
+# Aparte del servicio que la pone: ese queda activo (RemainAfterExit) y arrancarlo otra vez no hace nada.
+Type=oneshot
+ExecStart=/usr/local/sbin/optimizar-ventana-inicial vigilar

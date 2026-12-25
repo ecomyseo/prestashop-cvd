@@ -31,7 +31,8 @@ if (!function_exists('cvd_hay_filas')) {
      * ese visitante no volvería a salir de la caché. Justo antes de enviar las cabeceras se mira quién es y se pone la
      * cookie cvd_p:
      *   - huella de la cookie de PrestaShop + «d» u «o» (idioma de la tienda u otro): anónimo, sin carrito, con la moneda
-     *     y el país de la tienda y sin avisos pendientes: el borde le puede dar la copia compartida;
+     *     y el país de la tienda y sin avisos pendientes: el borde le puede dar la copia compartida. Con «p» detrás,
+     *     PrestaShop ya no mirará el país de su navegador (cvd_pais_decidido);
      *   - «1»: cualquier otra cosa, o cualquier duda: va directo a PrestaShop.
      * La carga PHP por auto_prepend_file desde el servidor interno del borde: no se toca ningún fichero de la tienda.
      * Solo actúa en peticiones web de @RAIZ@.
@@ -163,6 +164,23 @@ if (!function_exists('cvd_anotar_grupo')) {
         file_put_contents($fichero, date('Y-m-d H:i:s', $ahora) . ' ' . (int) $grupo . "\n", LOCK_EX);
     }
 }
+if (!function_exists('cvd_pais_decidido')) {
+    /**
+     * Con «detectar el país», PrestaShop solo mira el del navegador mientras su cookie no lleva moneda (FrontController::init,
+     * igual de 1.7 a 9.2); desde entonces pinta con el de la tienda. Cuenta la moneda que el navegador tiene de verdad: si la
+     * cookie ha cambiado y no se ha enviado, la página siguiente aún podría decidirlo.
+     *
+     * @param object $cookie la cookie de PrestaShop
+     *
+     * @return bool
+     */
+    function cvd_pais_decidido($cookie)
+    {
+        $dentro = (array) $cookie;
+
+        return !empty($cookie->id_currency) && isset($dentro["\0*\0_modified"]) && $dentro["\0*\0_modified"] === false;
+    }
+}
 if (!function_exists('cvd_marca_visitante')) {
     /**
      * @param object   $ctx        el contexto de PrestaShop
@@ -174,7 +192,8 @@ if (!function_exists('cvd_marca_visitante')) {
      * @param callable|null $compartible con --carrito-compartido=si, dice si un carrito de invitado con líneas deja ver la
      *                                   página compartida; null: todo carrito con líneas va directo
      *
-     * @return string|null el valor de cvd_p (acabado en «c» si va con carrito), o null si no hay que poner nada
+     * @return string|null el valor de cvd_p (con «p» si el país de su navegador ya no cuenta y acabado en «c» si va con
+     *                     carrito), o null si no hay que poner nada
      */
     function cvd_marca_visitante($ctx, $nombre, array $cabeceras, $recibidas, callable $hayLineas, callable $conf,
         $compartible = null)
@@ -230,7 +249,8 @@ if (!function_exists('cvd_marca_visitante')) {
         }
         $idioma = empty($ctx->language->id) ? 0 : (int) $ctx->language->id;
 
-        return substr(md5($valor), 0, 16) . ($idioma === (int) $conf('PS_LANG_DEFAULT') ? 'd' : 'o') . $conCarro;
+        return substr(md5($valor), 0, 16) . ($idioma === (int) $conf('PS_LANG_DEFAULT') ? 'd' : 'o')
+            . (cvd_pais_decidido($cookie) ? 'p' : '') . $conCarro;
     }
 }
 if (!function_exists('cvd_cookie_carro')) {
@@ -250,7 +270,7 @@ if (!function_exists('cvd_cookie_carro')) {
             return null;
         }
         $fin = '; SameSite=Lax' . ($seguro ? '; Secure' : '');
-        if (strlen($marca) === 18) {
+        if (preg_match('/^[0-9a-f]{16}[do]p?c$/D', $marca)) {
             return 'Set-Cookie: cvd_c=1; Path=/; Max-Age=604800' . $fin;
         }
         if (preg_match('/(?:^|;)\s*cvd_c=/', (string) $recibidas)) {

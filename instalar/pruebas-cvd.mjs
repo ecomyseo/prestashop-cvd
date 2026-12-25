@@ -86,7 +86,9 @@ function igual(que, sale, esperado) {
     datos.clear();
 }
 
-// Etiquetas de campaña: fuera de la dirección de la copia, salvo las que lee PHP.
+// Etiquetas de campaña: fuera de la dirección de la copia, salvo las que lee PHP. Con «etiquetas», el módulo viene pintado
+// como en una tienda con un módulo activo que lee epik y otro que lee ttclid.
+const deUna = process.argv.includes('etiquetas');
 for (const [llega, sale] of [
     ['/19-jamones', '/19-jamones'],
     ['/19-jamones?gclid=abc&utm_source=google', '/19-jamones'],
@@ -102,6 +104,16 @@ for (const [llega, sale] of [
     ['/x?utm_source=mailchimp&utm_medium=e', '/x?utm_source=mailchimp&utm_medium=e'],
     ['/x?utm_medium=e&mc_cid=1', '/x?utm_medium=e&mc_cid=1'],
     ['/x?xgclid=1', '/x?xgclid=1'],
+    // 22/12/2026: los anuncios de Pinterest. «pp» solo con sus dos valores: con otro podría ser un parámetro de la tienda.
+    ['/10-muebles?pp=0&epik=dj0yJnU9&utm_source=pinterest', deUna ? '/10-muebles?pp=0&epik=dj0yJnU9&utm_source=pinterest' : '/10-muebles'],
+    ['/10-muebles?epik=dj0yJnU9&pp=1&page=2', deUna ? '/10-muebles?epik=dj0yJnU9&pp=1&page=2' : '/10-muebles?page=2'],
+    ['/x?utm_source=tiktok&ttclid=E.C.P', deUna ? '/x?utm_source=tiktok&ttclid=E.C.P' : '/x'],
+    ['/x?utm_source=tiktok', '/x'],
+    ['/x?xttclid=1', '/x?xttclid=1'],
+    ['/x?pp=2', '/x?pp=2'],
+    ['/x?pp=10', '/x?pp=10'],
+    ['/x?pp', '/x?pp'],
+    ['/x?app=1&xepik=1', '/x?app=1&xepik=1'],
 ]) {
     igual('campaña ' + llega, cvd.uri({ variables: { request_uri: llega } }), sale);
 }
@@ -197,6 +209,17 @@ igual('ni dentro de un valor', quien('a=st_list_grid=1'), '0');
 igual('invitado con carrito', quien(`${anonimo}c`), compartido ? '0' : '1');
 igual('invitado con carrito en otro idioma, en la dirección sin idioma', quien(`${anonimo.slice(0, -1)}oc`), '1');
 igual('la marca con carrito de otra cookie no vale', quien(`PrestaShop-0a=otra; cvd_p=${marca}c`), '1');
+// «p»: PrestaShop ya no mira el país del navegador de ese visitante.
+igual('con el país decidido', quien(`${anonimo}p`), '2');
+igual('con el país decidido y carrito', quien(`${anonimo}pc`), compartido ? '2' : '1');
+igual('con el país decidido, en otro idioma y en la dirección sin idioma', quien(`${anonimo.slice(0, -1)}op`), '1');
+igual('con el país decidido, en otro idioma y con él en la dirección',
+    cvd.personal({ headersIn: { Cookie: `${anonimo.slice(0, -1)}op` }, uri: '/es/x.html' }), '2');
+igual('la marca de otra cookie no decide el país', quien(`PrestaShop-0a=otra; cvd_p=${marca}p`), '1');
+igual('una marca mal escrita', quien(`${anonimo}cp`), '1');
+// Hay módulos que guardan lo suyo en otra cookie de PrestaShop: vale la que casa con la marca, llegue donde llegue.
+igual('con la cookie de un módulo delante', quien(`PrestaShop-0b=otra; ${anonimo}p`), '2');
+igual('y con ella detrás', quien(`${anonimo}p; PrestaShop-0b=otra`), '2');
 
 if (compartido) {
     const avisos = [];

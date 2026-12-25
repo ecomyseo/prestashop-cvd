@@ -61,7 +61,7 @@ ventana inicial de 48 paquetes cabe en una.
 
 | Opción | Qué hace |
 |---|---|
-| `--ventana=48` | Paquetes de la ventana inicial, entre 10 y 100. Más de 64 no está medido. |
+| `--ventana=48` | Paquetes de la ventana inicial, entre 10 y 100. Con 64 y con 80 la página no llega antes: un navegador de Windows acepta unos 64 KB de entrada, que son estos 48. |
 
 Por qué 48: el HTML de la ficha del banco (44 KB en brotli) son 35 paquetes, contando los registros TLS de 4 KB y los
 dos tickets de sesión que el servidor manda al principio; con 32 todavía hacían falta dos viajes.
@@ -80,7 +80,9 @@ una página a otra (unos 25 ms por página).
 
 Escribe `/usr/local/sbin/optimizar-ventana-inicial` y `optimizar-ventana-inicial.service`, que lo lanza al arrancar y
 lo deshace al pararlo. Si existe networkd-dispatcher o NetworkManager, deja además un aviso para volver a ponerla
-cuando la red se reconfigure (rehace las rutas sin la ventana). Lo que no toca:
+cuando la red se reconfigure (rehace las rutas sin la ventana). Ese aviso no siempre llega (el 10/12/2026 una
+actualización de systemd reinició la red en dos servidores y la ventana se perdió sin que saltara), así que
+`optimizar-ventana-vigilar.timer` mira cada 5 minutos y la repone solo donde falte. Lo que no toca:
 
 - **Las rutas de varios caminos** (`nexthop`): `ip route change` sin ellos las borraría.
 - **La ruta de IPv6 que anuncia el router** (`proto ra`, con caducidad): la rehace él solo cada pocos minutos. Los
@@ -190,7 +192,9 @@ Alrededor del borde, para que la página entera (no solo el HTML) llegue antes:
 
 - **Compresión**: las páginas se comprimen una sola vez al guardarlas, con brotli para los navegadores que lo admiten y
   gzip para el resto; CSS, JS, fuentes y SVG, con brotli al máximo. Dos servidores internos (`--compresor`,
-  `--compresor-html`) lo hacen; sin el módulo brotli de Nginx, todo sale con gzip.
+  `--compresor-html`) lo hacen. Si Nginx no tiene el módulo brotli (el de nginx.org no lo trae), las páginas las comprime
+  el optimizador con la biblioteca del sistema, la que usan curl y Apache: pesan entre un 17 y un 32 % menos que con gzip
+  y no hay que instalar nada; CSS, JS y fuentes se quedan entonces en gzip. Sin optimizador ni módulo, todo sale con gzip.
 - **WebP**: las fotos JPG y PNG se convierten una vez (servicio `cvd-webp-<nombre>`, con Pillow) y se guardan; el
   navegador que dice aceptar WebP las recibe así, el resto como estaban. La dirección de la imagen no cambia. Si la
   tienda ya tiene sus propias WebP y las sirve ella, se usan las suyas: al origen se le pide diciendo que se admiten.
@@ -265,6 +269,8 @@ Alrededor del borde, para que la página entera (no solo el HTML) llegue antes:
     suelta en su orden. Medido: **0 peticiones de analítica antes de entrar** y la página de origen sin ninguna mientras
     el ratón está quieto. Una precarga que no se usa no cuenta como visita.
   - El JavaScript de la propia tienda que va tras el pintado espera también a que el visitante entre.
+  - Las fotos, letras, hojas y guiones de esa página se sirven aunque no salgan de la caché (una foto con un nombre sin
+    extensión); otra página que tuviera que ir a PrestaShop se rechaza, y el navegador la pide normal al pulsar.
   - Una respuesta directa que deja cookies (entrar en la cuenta, añadir al carrito) manda `Clear-Site-Data:
     "prefetchCache", "prerenderCache"`, para que no se enseñe una página precargada antes con la sesión anterior.
   - Solo Chrome, Edge y Opera la usan (Firefox y Safari no hacen nada con estas reglas). Chrome no pinta por adelantado
@@ -392,9 +398,19 @@ era una página que se iba a guardar, el
 caso sale en `optimizar.sh estado` (línea «grupos»), en `/resumen` (`grupo_ajeno`) y en el registro del vigilante. Queda
 apuntado en `var/logs/cvd-grupo.log` de la tienda: fecha y número de grupo, nada del visitante. No envía avisos.
 
+Con «detectar el país» (`PS_DETECT_COUNTRY`), quien tiene el navegador en el idioma de otro país activo va directo en sus
+dos primeras páginas. La primera se la pinta PrestaShop con ese país. En la segunda su cookie ya lleva moneda, PrestaShop
+deja de mirar el navegador y pinta con el país de la tienda: la marca acaba en `p` y desde la tercera usa la copia.
+Con `--pais-navegador=compartido` también esas dos salen de la copia, con los precios del país de la tienda: quien navega
+desde un país al que se le enseñan sin IVA deja de verlos así en la primera página (en las demás ya los veía con él).
+Mientras no tenga cookie de la tienda, a PrestaShop no le llega el idioma de su navegador, y así elegir talla o añadir al
+carrito le contesta con el mismo precio que la página. Las direcciones sin idioma de una tienda con varios sí lo reciben.
+Si la web pública no manda al borde todas las peticiones, a las que van directas a PrestaShop hay que ponerles la misma
+cabecera en su `server`: `proxy_set_header Accept-Language $cvd_NOMBRE_idioma_php;` (repitiendo las demás que use).
+
 Va siempre directo: quien ha entrado en su cuenta, tiene algo en el carrito, ha elegido otra moneda, está en un grupo de precios que no es el de «Visitante» o tiene un aviso
 pendiente; las peticiones AJAX y JSON, todo lo que no sea GET o HEAD, cualquier otro parámetro
-(`id_product_attribute`...; las etiquetas de campaña `utm_*`, `gclid` y `fbclid`, solo con `--campanas=directas`), el carrito, el pedido, la cuenta y la administración. También los robots y asistentes de IA (salvo los de
+(`id_product_attribute`...; las etiquetas de campaña, solo con `--campanas=directas` o si las lee el PHP de la tienda), el carrito, el pedido, la cuenta y la administración. También los robots y asistentes de IA (salvo los de
 `--buscadores`),
 quien pide JSON o markdown en vez de una página, quien trae una cookie de `--cookie-directa` y las direcciones de los
 módulos (`/module/...`) y los ficheros `.php`, por donde llegan las validaciones y avisos de las formas de pago. Una
@@ -479,7 +495,7 @@ bash instalar/optimizar.sh instalar cvd --plataforma=prestashop --raiz=/var/www/
 | `--buscadores=no\|si\|forzar` | `no` | Buscadores con la copia compartida (ver «Buscadores, agentes de IA y dispositivos»); `--buscadores-lista` dice cuáles. |
 | `--limite-ia=1` | `1` | Páginas por segundo para cada familia de agentes de IA, entre todas sus direcciones; `0`, sin tope. `--limite-ia-agentes` dice cuáles. |
 | `--un-dispositivo` | no | Una sola copia para ordenador, móvil y tableta. |
-| `--campanas=compartidas\|directas` | `compartidas` | Visitas con `gclid`, `fbclid` o `utm_`: salen de la copia, salvo que algún PHP de la tienda lea esas etiquetas (entonces, `directas`). |
+| `--campanas=compartidas\|directas` | `compartidas` | Visitas con `gclid`, `fbclid` o `utm_`: salen de la copia, salvo que las lea algún PHP de la tienda (núcleo, override, cualquier tema o módulo activo); entonces, `directas`. Si solo se lee la etiqueta de una plataforma (`ttclid` de TikTok, `epik` de Pinterest…), van directas las visitas que la traen. Se mira al instalar: si después se activa un módulo que las lea, hay que volver a instalar. |
 | `--ruta-extra='~^/regex$'` | | Otra dirección que se puede guardar; se puede repetir. |
 | `--cookie-directa=a,b` | se detecta la de Panda | Quien trae una de estas cookies va directo a PrestaShop: para las que cambian lo que pinta PHP en la misma dirección. La de lista o cuadrícula de los temas Panda (`st_list_grid`) se añade sola cuando el tema la usa. |
 | `--carrito-compartido=auto\|si\|no` | `auto` | El invitado con carrito sigue recibiendo la copia compartida (ver «Invitados con carrito»). |
@@ -488,7 +504,7 @@ bash instalar/optimizar.sh instalar cvd --plataforma=prestashop --raiz=/var/www/
 | `--config-ignorar='REGEXP'` | | Nombres de configuración que se reescriben solos (marcas de tiempo, candados, testigos). Cada nombre entero y anclado: `^(NOMBRE_A$\|PREFIJO_B_)`. No se admite una expresión que case con configuración que pinta páginas. |
 | `--marca=origen\|pool\|no` | `origen` | Dónde va la marca de visitantes anónimos. `pool`: en el PHP-FPM que sirve la tienda, para un origen Apache. |
 | `--geo=auto\|no` | `auto` | Con la geolocalización activada: caché para las IP del país por defecto, o ninguna mientras lo esté. |
-| `--pais-navegador=directo\|compartido` | `directo` | Con «detectar el país», la visita cuyo navegador pide otro país activo. |
+| `--pais-navegador=directo\|compartido` | `directo` | Con «detectar el país», la visita cuyo navegador pide otro país activo, mientras PrestaShop no haya decidido el suyo (las dos primeras páginas). |
 | `--sin-idioma=directo\|compartido` | `directo` | Con varios idiomas, las direcciones sin idioma (la raíz incluida). |
 | `--cubos=auto\|si\|no` | `auto` | Cada venta renueva solo las fichas de su grupo (`auto`: si la dirección lleva el número de producto). |
 | `--compresor=IP:PUERTO` | `127.0.0.1:8095` | Servidor interno que comprime CSS, JS y fuentes. |
@@ -553,6 +569,31 @@ cambio. `X-Forwarded-Proto` es imprescindible: sin él, una tienda con HTTPS con
 una redirección. Los dos búferes también: sin ellos, entrar en una cuenta puede dar un 502 (`upstream sent too big
 header` en el registro de errores), porque PrestaShop manda cabeceras grandes. `X-Real-IP $remote_addr` también: el
 borde cree la `X-Real-IP` que le llega desde `127.0.0.1`, y sin esa línea pasaría la que haya escrito el visitante.
+
+En ese mismo `server`, dos líneas más si no las tiene ya:
+
+```nginx
+http2 on;
+keepalive_timeout 300s;
+```
+
+`http2 on;` es de Nginx 1.25.1 en adelante (`nginx -v` lo dice). Con uno anterior, como el 1.22 de Debian 12 o el 1.24 de
+Ubuntu 24.04, `nginx -t` la rechaza: en su lugar se añade `http2` a los `listen` que ya hay, `listen 443 ssl http2;` y
+`listen [::]:443 ssl http2;`.
+
+La primera, para que la foto y los estilos vayan por la conexión que ya está abierta; con HTTP/1.1 el navegador abre
+otras, y cada una cuesta tres viajes de red. La segunda, para la página siguiente: si la conexión se cierra a los 30
+segundos, quien lee una ficha y pulsa otra tiene que abrirla de nuevo. Medido el 22/12/2026 desde España contra tiendas en
+Alemania, primer byte de la página que se pulsa tras 40 segundos de lectura: 226 ms con la conexión cerrada y 45-49 ms con
+ella abierta. Las conexiones paradas casi no gastan, y si Nginx se queda sin sitio cierra primero las más antiguas.
+
+Un panel rehace el `server` cuando se actualiza: el cambio va en el fichero que el panel conserva. En HestiaCP,
+`/home/USUARIO/conf/web/DOMINIO/nginx.ssl.conf_cvd`; en Plesk, las directivas adicionales de Nginx del dominio.
+
+Dos avisos sobre `http2 on;`. En Plesk, si más tarde se activa HTTP/2 para todo el servidor, hay que quitar antes esa
+línea: Nginx no admite la directiva dos veces en el mismo `server` y Plesk dejaría de aplicar cambios. Y si el Apache de la
+tienda tiene `mod_http2`, hay que añadir `proxy_hide_header Upgrade;`: contesta con una cabecera `Upgrade: h2,h2c` que Safari
+no admite dentro de HTTP/2, y la página no se abre.
 
 Para comprobarlo, en el servidor y dos veces seguidas: `curl -sI -H 'Host: tienda.com' -H 'X-Forwarded-Proto: https'
 http://127.0.0.1:8093/ | grep -i x-nginx-cache`; la segunda, `HIT` (desde fuera esa cabecera no se ve). Y en un
@@ -621,6 +662,30 @@ cambio o baja de la tienda falla** con el error 1449 («The user specified as a 
 
 Si la base de datos `cvd_<nombre>` no existe (una copia sin ella), los disparadores no fallan: no hacen nada.
 
+### Cuando un panel rehace PHP-FPM: la revisión cada 5 minutos
+
+Con `--marca=pool` la marca de visitantes es una línea en el pool de PHP-FPM de la tienda, y un panel de alojamiento
+reescribe ese fichero entero cuando quiere: al actualizarse, al reconstruir el dominio o al cambiar la versión de PHP. Sin
+la marca **la portada sigue saliendo de la copia**, así que a primera vista todo va bien, pero las páginas con dirección
+propia no se guardan nunca (cada visita espera a PrestaShop y el calentador las pide sin parar) y los visitantes con cookie
+de PrestaShop van siempre directos. Pasó el 18/12/2026 en cuatro tiendas al actualizarse HestiaCP: las fichas servidas de
+la copia bajaron del 90 % a cero.
+
+`cvd-revisar-<nombre>.timer` lanza cada 5 minutos, como root, `optimizar.sh revisar cvd --nombre=<nombre>`:
+
+1. Pide la portada al origen como el borde cuando va a guardar una copia. Si la marca contesta, no hace nada más.
+2. Si la tienda contesta 200 dos veces y la marca no, la vuelve a poner en su pool (o en el de la versión de PHP a la que el
+   panel haya pasado la tienda), recarga PHP-FPM solo si acepta la configuración y mira otra vez. Si la tienda no queda
+   contestando 200 con la marca cargada, la quita y lo deja como estaba.
+3. No insiste: tras un intento fallido espera 6 horas, porque cada recarga puede cortar peticiones en curso. No tapa el
+   `auto_prepend_file` de otro programa, y con la tienda caída o en mantenimiento no toca nada.
+4. Avisa si en la última hora ha habido más de 100 visitas a páginas que no son la portada y menos del 5 % ha salido de la
+   copia, sea cual sea la causa.
+
+Lo que hace queda en `journalctl -u cvd-revisar-<nombre>`; si algo necesita que lo mire una persona, la unidad queda en
+fallo (`systemctl --failed`). `optimizar.sh estado` dice si PHP carga la marca y cuántas páginas de la última hora han
+salido de la copia, la portada por un lado y el resto por otro.
+
 ### Módulos nuevos y tablas nuevas
 
 Un módulo que crea tablas o columnas al instalarse las deja sin disparadores. El vigilante lo detecta en un segundo y
@@ -661,6 +726,12 @@ instala (systemd interpretaría esos caracteres): se avisa al instalar y hay que
 
 Las tablas que no cambian lo que se ve (estadísticas, conexiones, registros, carritos) están en
 `plantillas/excluidas-prestashop.txt`: las escrituras en ellas mantienen la caché vigente.
+
+Esa lista y la de claves de configuración crecen con cada versión del instalador, porque los módulos estrenan tablas de
+registro. Para ponerlas al día en una tienda ya instalada basta con sustituir `/opt/optimizar/instalar` por la versión
+nueva y lanzar `bash /opt/optimizar/instalar/optimizar.sh reparar cvd --nombre=<nombre>`: entran las tablas nuevas, se
+cambian solo los disparadores que llevan dentro una lista distinta y la caché sigue como estaba. No hace falta repetir
+la instalación. Si una tabla sale de la lista, sí se rehacen todos los disparadores y se vacía la caché.
 
 Al instalar o actualizar los disparadores, el instalador añade el contador de precios a las mismas 16 filas de versiones.
 El vigilante revisa el calendario de precios especiales cada 30 segundos y cuando cambia ese contador. En instalaciones
@@ -745,6 +816,8 @@ La primera visita a una página que no está guardada la pinta PrestaShop. Para 
   pedir cada copia en cuanto caduca (`--tope`), también las más visitadas. Con un tope corto y un catálogo grande el
   recorrido es casi continuo.
 - Tras un pedido, vuelve a pedir solo las fichas del grupo que se ha renovado.
+- Si el borde se apaga unos segundos porque el vigilante no ha podido latir y vuelve con la misma versión, sigue por donde
+  iba: las copias siguen valiendo. Las páginas que pidió con el borde apagado no quedaron guardadas, así que las repite.
 - No aprende de los robots: una dirección que solo recorre un buscador no se vuelve a fabricar.
 
 Va con `nice` y prioridad de disco más baja, y para en cuanto la carga sube. `optimizar.sh estado` enseña qué tiene
@@ -758,6 +831,9 @@ guardado y por dónde va.
 - Los módulos de seguridad, cortafuegos o estadísticas que registran cada visita desde PHP no ven las que salen de la
   copia.
 - Con la geolocalización de PrestaShop activada solo comparten copia las IP del país por defecto; las demás van directas.
+  Con una base de IP antigua, parte de los clientes del propio país cuentan como de fuera: conviene ponerla al día (la lista
+  se rehace sola) o apagar la geolocalización si no se vende fuera. Al apagarla hay que repetir `instalar cvd` con las
+  mismas opciones: hasta entonces las visitas de fuera siguen yendo directas.
   Un módulo de terceros que cambie la página según la IP o el país sin cookie vería la copia de otro: con uno así no se
   instala cvd.
 - Una ruta propia que no se puede convertir (`comprobar` la nombra) va directa, o se añade con `--ruta-extra`.
@@ -913,12 +989,12 @@ el registro HTTPS en el DNS, conviene quitarlo también.
 | `/etc/optimizar/` | Configuración propia (con la clave de MariaDB del vigilante y la clave interna, solo root). |
 | `/etc/nginx/conf.d/optimizar-clave-<nombre>.conf` | La clave interna, para Nginx (solo root). |
 | `/opt/optimizar/` | Programas propios (vigilante, njs, marca, conversor WebP, optimizador, calentador, lista del catálogo). |
-| `/opt/optimizar/instalar/` | Copia de root del instalador, la que usa la reparación automática de disparadores. |
+| `/opt/optimizar/instalar/` | Copia de root del instalador, la que usan la reparación automática de disparadores y la revisión cada 5 minutos. |
 | `/run/cvd-vigilante-<nombre>/reparar` | El aviso del vigilante para que root rehaga los disparadores (existe solo mientras falta alguno). |
 | `/etc/nginx/conf.d/optimizar-*.conf` | Borde y origen (y el origen con marca) de cada instancia de cvd. |
 | `/etc/nginx/conf.d/optimizar-gzip.conf` | Nivel de gzip de Nginx (`zlib-ng --gzip-nivel`). |
-| `/usr/local/sbin/optimizar-ventana-inicial`, `optimizar-ventana-inicial.service`, `50-optimizar-ventana-inicial` en `networkd-dispatcher/routable.d/` o `NetworkManager/dispatcher.d/` | Ventana TCP inicial (`red`). |
-| `/etc/systemd/system/cvd-{vigilante,disparadores,webp,optimizador,calentador,urls}-<nombre>.service`, `cvd-disparadores-<nombre>.path`, `cvd-urls-<nombre>.timer`, `optimizar-php-fpm.service` | Servicios. |
+| `/usr/local/sbin/optimizar-ventana-inicial`, `optimizar-ventana-inicial.service`, `optimizar-ventana-vigilar.{timer,service}`, `50-optimizar-ventana-inicial` en `networkd-dispatcher/routable.d/` o `NetworkManager/dispatcher.d/` | Ventana TCP inicial (`red`). |
+| `/etc/systemd/system/cvd-{vigilante,disparadores,webp,optimizador,calentador,urls}-<nombre>.service`, `cvd-disparadores-<nombre>.path`, `cvd-urls-<nombre>.timer`, `cvd-revisar-<nombre>.{timer,service}`, `optimizar-php-fpm.service` | Servicios. |
 | `/var/log/nginx/optimizar-cvd-<nombre>.log` | Lo que aprende el calentador (dirección y si salió de la copia, sin IP). |
 | `/var/lib/cvd-urls-<nombre>/`, `/var/lib/private/cvd-calentador-<nombre>/` | Lista del catálogo y estado del calentador. |
 | `/opt/optimizar/h3/` (binario, `conf/optimizar-h3.conf`, `version`, `ventana`), `/opt/optimizar/h3-fuentes/`, `/var/lib/optimizar-h3/` | La Nginx de HTTP/3, sus fuentes (con la clave de firma de nginx.org) y sus temporales (`h3`). |

@@ -19,6 +19,8 @@
 #   reparación  /etc/systemd/system/cvd-disparadores-<nombre>.{path,service} y una copia de este instalador en
 #             /opt/optimizar/instalar: cuando un módulo crea una tabla o una columna, el vigilante lo ve, apaga la caché
 #             y deja un aviso; root rehace los disparadores y la caché vuelve sola (el vigilante no puede: solo lee)
+#   revisión  /etc/systemd/system/cvd-revisar-<nombre>.{timer,service}: cada 5 minutos mira que PHP siga cargando la
+#             marca; si un panel ha rehecho el pool de PHP-FPM y se la ha llevado, la repone
 #   paquetes  con --instalar-paquetes: brotli de Nginx, python3 y python3-pil (estos no se quitan)
 #
 # Las páginas valen hasta que cambia un dato que las pinta, sin plazo corto: todos los visitantes sin sesión, con o sin
@@ -29,6 +31,9 @@
 CVD_UNIDADES=/etc/systemd/system
 CVD_OPT=$OPT_DIR/cvd
 CVD_VIG=$CVD_OPT/vigilante.php
+# La revisión periódica: que PHP siga cargando la marca y que las páginas salgan de la copia.
+# shellcheck source=cvd-revisar.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/cvd-revisar.sh"
 # Parámetros que no cambian la página según quién la pida: paginación, orden y búsqueda.
 # Cada uno con la forma que puede tener: lo que no la cumpla va directo a PrestaShop y no se guarda, así nadie llena la
 # caché inventando valores.
@@ -58,6 +63,21 @@ cvd_t() { printf '`%s`.`%s%s`' "$CVD_BD" "$CVD_P" "$1"; }
 # los de su grupo y los generales (en una consulta con name='...' y sin alias).
 CVD_SHOP=''
 CVD_F_TIENDA=''
+
+# Deja las dos como las dejó --tienda al instalar la instancia cuyo fichero de entorno es $1 (vacías con una sola tienda). El
+# filtro sale de la condición de apagado del vigilante, que siempre lo lleva. 22/12/2026: «reparar» no lo recordaba y rehacía
+# las listas de países e idiomas con los de cualquiera de las tiendas; en cuanto no fueran los mismos, el vigilante no las
+# daría por buenas y la caché se quedaría apagada.
+cvd_tienda_instalada() {
+    local linea re='AND \(id_shop = ([1-9][0-9]*) OR \(id_shop IS NULL AND \(id_shop_group IS NULL OR id_shop_group = [0-9]+\)\)\)'
+    CVD_SHOP=''
+    CVD_F_TIENDA=''
+    linea=$(sed -n '/^CVD_APAGADA_SI=/{p;q}' "$1" 2>/dev/null || true)
+    if [[ "$linea" =~ $re ]]; then
+        CVD_SHOP=${BASH_REMATCH[1]}
+        CVD_F_TIENDA=${BASH_REMATCH[0]}
+    fi
+}
 
 # Las tablas de plantillas/excluidas-prestashop.txt, una por línea y sin prefijo (el fichero lleva varias por línea).
 cvd_excluidas() {
@@ -172,6 +192,7 @@ cvd_reparar() {
     CVD_C=cvd_$n
     CVD_BD=$E_ESQ
     CVD_P=${E_P:-}
+    cvd_tienda_instalada "$E_ENV"
     CVD_EXCLUIR=${E_EXCLUIR:-}
     CVD_CONFIG_IGNORAR=${E_CONFIG_IGNORAR:-}
     CVD_IGNORAR_COLUMNAS=${E_IGNORAR_COLUMNAS:-}
@@ -190,6 +211,11 @@ cvd_reparar() {
         CVD_LEER_ENV=''
     else
         aviso "cvd «$n» se instaló con una versión que no mira los países ni los idiomas del navegador: repite «optimizar.sh instalar cvd» con las mismas opciones"
+    fi
+    preparar_sql
+    if ! cvd_listas_al_dia; then
+        aviso "cvd «$n»: no se han podido poner al día las listas de tablas y claves que no renuevan la caché (se queda con las que tenía); repite la reparación en un rato"
+        mal=1
     fi
     for ((i = 1; i <= 3; i++)); do
         r=0
@@ -362,7 +388,14 @@ cvd_propio() {
     return 1
 }
 
-# cvd_libre DIRECCIÓN ANTERIOR OPCIÓN: cuenta un problema si otro programa ya escucha en ese puerto.
+# ¿Puede el optimizador dar las páginas en brotli? Con la biblioteca del sistema (la de curl y Apache), sin tocar Nginx.
+cvd_brotli_optimizador() {
+    [ "$CVD_OPTIMIZADOR" != no ] && "$CVD_PYTHON_OPT" -I -c '
+import ctypes
+b = ctypes.CDLL("libbrotlienc.so.1")
+b.BrotliEncoderCompress, b.BrotliEncoderMaxCompressedSize' > /dev/null 2>&1
+}
+
 # Memoria máxima de la unidad del optimizador: los procesos que va a usar (la misma cuenta que hace optimizador.py:
 # auto = la mitad de los núcleos hasta 8, y nunca más de los que caben en un cuarto de la memoria libre a 200 MB) por
 # 350 MB cada uno y 150 MB del padre.
@@ -380,6 +413,7 @@ cvd_opt_memoria() {
     echo "$((p * 350 + 150))M"
 }
 
+# cvd_libre DIRECCIÓN ANTERIOR OPCIÓN: cuenta un problema si otro programa ya escucha en ese puerto.
 cvd_libre() {
     if [ "$1" = "$2" ] || ! escuchando "$1"; then
         return 0
@@ -504,18 +538,23 @@ cvd_pool_poner() {
     return $r
 }
 
-# cvd_fpm_recargar BINARIO SERVICIO: recarga PHP-FPM solo si acepta su configuración.
-cvd_fpm_recargar() {
+# cvd_fpm_acepta BINARIO SERVICIO: si PHP-FPM acepta su configuración tal como está ahora.
+cvd_fpm_acepta() {
     local salida conf
-    if [ -n "${3:-}" ] && cvd_es_apache "$3"; then
-        cvd_apache_aplicar "$3" || return 1
-    fi
     conf=$(systemctl show -p ExecStart --value "$2" 2>/dev/null |
         sed -n 's/.*[[:space:]]--fpm-config[[:space:]]\+\([^ ;]*\).*/\1/p' | head -n 1 || true)
     if ! salida=$("$1" ${conf:+--fpm-config "$conf"} -t 2>&1); then
         aviso "PHP-FPM no acepta su configuración: $(printf '%s\n' "$salida" | tail -n 3)"
         return 1
     fi
+}
+
+# cvd_fpm_recargar BINARIO SERVICIO: recarga PHP-FPM solo si acepta su configuración.
+cvd_fpm_recargar() {
+    if [ -n "${3:-}" ] && cvd_es_apache "$3"; then
+        cvd_apache_aplicar "$3" || return 1
+    fi
+    cvd_fpm_acepta "$1" "$2" || return 1
     systemctl reload "$2"
 }
 
@@ -739,7 +778,22 @@ cvd_marca_en_pool() {
     cvd_marca_fuera "$1" "$destino" "$PHP_FPM_BIN" "$PHP_SERVICIO" "$2" ||
         cvd_deshacer "con la marca el origen responde ${despues:-nada} (antes ${antes:-nada}) y no he podido quitarla del pool"
     CVD_MARCA=0
+    # Apuntado como «pool», la revisión de cada 5 minutos la volvería a poner.
+    estado_poner "cvd-$1" MARCA_MODO no
     aviso "con la marca en el pool, el origen responde ${despues:-nada} (antes ${antes:-nada}): se ha quitado y los visitantes con cookie de PrestaShop irán siempre directos"
+}
+
+# La tienda falla con la marca ya puesta ($1: instancia; $2: la marca; $3: lo que ha contestado): se quita de donde esté y se
+# apunta, para que la revisión de cada 5 minutos no la vuelva a poner. Repetir la instalación la prueba otra vez.
+cvd_marca_retirar() {
+    if [ "$CVD_MARCA_MODO" = pool ]; then
+        cvd_marca_fuera "$1" "${CVD_MARCA_EN:-$PHP_POOL}" "$PHP_FPM_BIN" "$PHP_SERVICIO" "$2" ||
+            cvd_deshacer "con la marca, PrestaShop responde HTTP ${3:-nada} y no he podido quitarla del pool"
+    else
+        cvd_origenes ''
+        nginx_probar_y_recargar || cvd_deshacer "Nginx no acepta el servidor de visitas directas sin la marca (arriba)"
+    fi
+    estado_poner "cvd-$1" MARCA_MODO no
 }
 
 # --marca=pool: el pool de la tienda es un fichero de una sola sección y PHP puede leer la marca.
@@ -1518,17 +1572,10 @@ cvd_comprobar() {
         CVD_IGNORAR_COLUMNAS=''
     fi
     CVD_CAMPANAS=$(op campanas)
+    CVD_CAMPANAS_PHP=''
     case "$CVD_CAMPANAS" in
     compartidas | directas) ;;
-    '')
-        CVD_CAMPANAS=compartidas
-        local leen
-        leen=$(cvd_lee_campanas "$(op raiz)")
-        if [ -n "$leen" ]; then
-            CVD_CAMPANAS=directas
-            aviso "estos ficheros leen en PHP etiquetas de campaña: $(printf '%s' "$leen" | paste -sd' ' -). Las visitas con gclid, fbclid o utm_ van directas; si se puede prescindir de ellas, --campanas=compartidas"
-        fi
-        ;;
+    '') cvd_decide_campanas "$(op raiz)" ;;
     *) falta "--campanas=$CVD_CAMPANAS: compartidas o directas" ;;
     esac
     CVD_CONFIG_IGNORAR=$(op config-ignorar)
@@ -1642,15 +1689,14 @@ cvd_comprobar() {
     if ! nginx_acepta 'set_real_ip_from 127.0.0.1;'; then
         falta "Nginx no tiene el módulo realip (--with-http_realip_module)"
     fi
-    # Brotli: CSS, JS y páginas pesan un 15-20 % menos que con gzip. Sin él se sirve gzip, como antes.
+    # Brotli: CSS, JS y páginas pesan un 15-30 % menos que con gzip. CVD_BR: 0, no hay; 1, lo pone Nginx; 2, falta
+    # instalar su módulo; 3, Nginx no lo tiene y las páginas las comprime el optimizador (más abajo).
     CVD_BR=0
     if nginx_acepta 'brotli on;'; then
         CVD_BR=1
     elif tiene instalar-paquetes && cvd_apt_nginx; then
         CVD_BR=2
         CVD_PAQUETES+=(libnginx-mod-http-brotli-filter)
-    else
-        aviso "Nginx no tiene brotli: CSS, JS y páginas saldrán con gzip (--instalar-paquetes lo pone si Nginx es el de la distribución)"
     fi
 
     # WebP: las fotos JPG y PNG, convertidas una vez y guardadas en el borde, para los navegadores que lo admiten.
@@ -1762,6 +1808,14 @@ cvd_comprobar() {
         fi
         if [ "$CVD_OPTIMIZADOR" != no ] && [[ ! "$CVD_PYTHON_OPT" =~ ^/[A-Za-z0-9/_.-]+$ ]]; then
             falta "Python 3 en una ruta rara («$CVD_PYTHON_OPT»)"
+        fi
+    fi
+    if [ "$CVD_BR" = 0 ]; then
+        if cvd_brotli_optimizador; then
+            CVD_BR=3
+            bien "Nginx no tiene brotli: las páginas las comprime con brotli el optimizador; CSS y JS saldrán con gzip"
+        else
+            aviso "Nginx no tiene brotli: CSS, JS y páginas saldrán con gzip (--instalar-paquetes lo pone si Nginx es el de la distribución)"
         fi
     fi
     # Pintar por adelantado sin el optimizador cargaría la analítica de otros sitios antes de que el visitante entre.
@@ -2071,7 +2125,8 @@ cvd_comprobar() {
             "$CVD_UNIDADES/cvd-webp-$n.service" "$CVD_UNIDADES/cvd-optimizador-$n.service" \
             "$CVD_UNIDADES/cvd-calentador-$n.service" \
             "$CVD_UNIDADES/cvd-urls-$n.service" "$CVD_UNIDADES/cvd-urls-$n.timer" \
-            "$CVD_UNIDADES/cvd-disparadores-$n.path" "$CVD_UNIDADES/cvd-disparadores-$n.service"; do
+            "$CVD_UNIDADES/cvd-disparadores-$n.path" "$CVD_UNIDADES/cvd-disparadores-$n.service" \
+            "$CVD_UNIDADES/cvd-revisar-$n.timer" "$CVD_UNIDADES/cvd-revisar-$n.service"; do
             if [ -e "$f" ]; then
                 falta "ya existe $f y no lo ha puesto este instalador"
             fi
@@ -2133,7 +2188,9 @@ cvd_plan() {
     if [ "$CVD_CARRITO" = si ] && [ "$CVD_MARCA" = 1 ]; then
         decir "      el invitado con carrito (sin dirección) sigue en la copia compartida: $CVD_OPT/carrito-$CVD_N.js le repinta la cabecera con la cookie cvd_c"
     fi
-    if [ "$CVD_BR" != 0 ]; then
+    if [ "$CVD_BR" = 3 ]; then
+        decir "      brotli en las páginas, que las comprime el optimizador (Nginx no tiene el módulo); gzip en CSS, JS y fuentes"
+    elif [ "$CVD_BR" != 0 ]; then
         decir "      brotli en páginas, CSS, JS y fuentes (gzip para quien no lo admite)"
     fi
     if [ "$CVD_WEBP" != no ]; then
@@ -2150,6 +2207,8 @@ cvd_plan() {
     fi
     decir "  recargar Nginx (sin cortar conexiones)"
     decir "  $CVD_UNIDADES/cvd-vigilante-$CVD_N.service como $CVD_USUARIO, arrancado y activado al inicio"
+    decir "  $CVD_UNIDADES/cvd-revisar-$CVD_N.{timer,service}: cada 5 minutos, que PHP siga cargando la marca (si un panel"
+    decir "      rehace el pool de PHP-FPM y la quita, se repone) y que las páginas salgan de la copia"
     decir "  $CVD_UNIDADES/cvd-disparadores-$CVD_N.{path,service} y una copia del instalador en $OPT_DIR/instalar: si un"
     decir "      módulo crea una tabla o una columna, root rehace los disparadores solo y la caché vuelve a encenderse"
     if [ "$CVD_CALIENTES" != no ]; then
@@ -2240,13 +2299,58 @@ CVD_CONFIG_SIEMPRE+='|^(ECOMSEOCONNECT_(CANDADO|ULTIMA_PASADA|VENTAS|SITEMAPS|TE
 CVD_CONFIG_SIEMPRE+='|^(PAYPAL_ACCESS_TOKEN[A-Z_]*|ETS_OPC_GUEST_ADDRESS_CLEANUP_AT|GSITEMAP_LAST_EXPORT|PS_AUTOUPGRADE_LAST_CHECK|SEQURA_(AUTOCRON_(LAST|NEXT)|REPORT_ERROR))$'
 CVD_CONFIG_SIEMPRE+='|^(CEDCONNECTOR_(ACTIVE_PLAN|AUTHORISE_TOKEN)|op_zohocrm_(api_token|time))$'
 CVD_CONFIG_SIEMPRE+='|^update_(adminmenu|dboptimization|masscarrier)$'
+CVD_CONFIG_SIEMPRE+='|^(RRSSFEED_(PASS_UNTIL|LAST_PASS|SWEEP|LAST_DELCHK|LAST_PRUNE)|ECOMCHECKMD5_OVERRIDE_PASS_TS)$'
 
-# cvd_lee_campanas CARPETA: los ficheros PHP de la tienda que leen etiquetas de campaña, menos los ya atendidos
-# (mailchimppro va directo; datalayertagmanager las lee al subir un pedido y las guarda su JavaScript).
+# Las etiquetas de campaña que cvd.js quita de la dirección (CAMPANA). Las generales sirven para apuntar de dónde llega
+# cualquier visita: si un PHP las lee, todas las de anuncios van directas. Las de una sola plataforma (TikTok, X,
+# Pinterest…) las lee su módulo: van directas las visitas que traen esa, y las demás salen de la copia.
+CVD_CAMPANAS_GENERALES='gclid|gbraid|wbraid|fbclid|msclkid|utm_[a-z_]+'
+CVD_CAMPANAS_DE_UNA='gclsrc|gad_source|gad_campaignid|dclid|ttclid|twclid|srsltid|epik|_gl'
+
+# cvd_lee_campanas CARPETA: «etiqueta fichero» por cada etiqueta de campaña que lee el PHP de la tienda, menos los ya
+# atendidos (mailchimppro va directo; datalayertagmanager las lee al subir un pedido y las guarda su JavaScript). Con un «-»
+# delante, las de un módulo que no está activo: al quitarlo puede quedar su carpeta, pero ese código ya no corre.
+# 22/12/2026: dos tiendas mandaban a PrestaShop cada visita de Google Shopping por uno así. Si no se pueden leer los
+# módulos, cuentan todos.
 cvd_lee_campanas() {
-    grep -rlE "(getValue|getIsset|\\\$_GET|\\\$_REQUEST|INPUT_GET|query->get)[^;]{0,12}['\"](gclid|gbraid|wbraid|fbclid|msclkid|utm_[a-z]+)['\"]" \
+    local activos etiquetas="($CVD_CAMPANAS_GENERALES|$CVD_CAMPANAS_DE_UNA)"
+    activos=$(cvd_leer_tienda "SELECT name FROM $(cvd_t module) WHERE active=1" 2>/dev/null) || activos=''
+    grep -raoE "(getValue|getIsset|\\\$_GET|\\\$_REQUEST|INPUT_GET|query->get)[^;]{0,12}['\"]${etiquetas}['\"]" \
         "$1/override" "$1/classes" "$1/controllers" "$1/themes" "$1/modules" --include='*.php' 2>/dev/null |
-        grep -vE '/vendor/|/modules/(mailchimppro|datalayertagmanager)/' | head -n 5 || true
+        grep -vE '/vendor/|/modules/(mailchimppro|datalayertagmanager)/' |
+        awk -v carpeta="$1/modules/" -v activos="${activos//$'\n'/ }" -v etiqueta="['\"]${etiquetas}['\"]" '
+            BEGIN { n = split(activos, a, " "); for (i = 1; i <= n; i++) si[a[i]] = 1 }
+            {
+                f = $0; sub(/\.php:.*/, ".php", f); lee = substr($0, length(f) + 2); parado = ""
+                if (n && index(f, carpeta) == 1) {
+                    m = substr(f, length(carpeta) + 1); sub(/\/.*/, "", m)
+                    if (!(m in si)) parado = "-"
+                }
+                while (match(lee, etiqueta)) {
+                    print parado substr(lee, RSTART + 1, RLENGTH - 2), f
+                    lee = substr(lee, RSTART + RLENGTH)
+                }
+            }' | sort -u || true
+}
+
+# cvd_decide_campanas CARPETA: sin --campanas, si las visitas de anuncios salen de la copia (CVD_CAMPANAS) y cuáles, aun
+# así, van directas porque un PHP lee su etiqueta (CVD_CAMPANAS_PHP: lo que se añade a CAMPANA_DE_PHP en cvd.js).
+cvd_decide_campanas() {
+    local todo leen parados
+    CVD_CAMPANAS=compartidas CVD_CAMPANAS_PHP=''
+    todo=$(cvd_lee_campanas "$1")
+    parados=$(sed -n "s#^-[^ ]* $1/modules/\([^/]*\)/.*#\1#p" <<< "$todo" | sort -u | paste -sd' ' -)
+    [ -z "$parados" ] || aviso "hay módulos sin activar que leen en PHP etiquetas de campaña: $parados. Ahora no cuentan; si se activa alguno, hay que volver a instalar cvd"
+    leen=$(grep -E "^($CVD_CAMPANAS_GENERALES) " <<< "$todo" || true)
+    if [ -n "$leen" ]; then
+        CVD_CAMPANAS=directas
+        aviso "estos ficheros leen en PHP etiquetas de campaña: $(cut -d' ' -f2- <<< "$leen" | sort -u | sed -n '1,5p' | paste -sd' ' -). Las visitas con gclid, fbclid o utm_ van directas; si se puede prescindir de ellas, --campanas=compartidas"
+        return 0
+    fi
+    leen=$(grep -E "^($CVD_CAMPANAS_DE_UNA) " <<< "$todo" || true)
+    [ -n "$leen" ] || return 0
+    CVD_CAMPANAS_PHP=$(cut -d' ' -f1 <<< "$leen" | sort -u | sed 's/.*/|&=/' | tr -d '\n')
+    aviso "estos ficheros leen en PHP la etiqueta de su plataforma: $(cut -d' ' -f2- <<< "$leen" | sort -u | sed -n '1,5p' | paste -sd' ' -). Las visitas que traen $(cut -d' ' -f1 <<< "$leen" | sort -u | paste -sd' ' -) van directas; las demás de anuncios salen de la copia"
 }
 
 # --config-ignorar: la condición del disparador de configuración para el suceso $1, de modo que escribir esos nombres
@@ -2324,11 +2428,171 @@ cvd_definidor() {
     sql -e "ALTER USER $u ACCOUNT LOCK" 2>/dev/null || true
 }
 
+# Cada tabla de la tienda que cumple la condición $1, con cuántas columnas tienen un nombre raro y sus columnas
+# («nombre:tipo», en orden).
+cvd_tablas_columnas() {
+    sql -e "SET SESSION group_concat_max_len = 16777216;
+            SELECT c.TABLE_NAME, SUM(c.COLUMN_NAME NOT REGEXP '^[A-Za-z0-9_]+\$'),
+                   GROUP_CONCAT(CONCAT(c.COLUMN_NAME, ':', c.DATA_TYPE) ORDER BY c.ORDINAL_POSITION SEPARATOR ' ')
+              FROM information_schema.COLUMNS c
+              JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+             WHERE c.TABLE_SCHEMA = '$CVD_BD' AND t.TABLE_TYPE = 'BASE TABLE'
+               AND $1
+             GROUP BY c.TABLE_NAME ORDER BY c.TABLE_NAME"
+}
+
+# Lee las líneas de cvd_tablas_columnas y escribe los tres disparadores de cada tabla, uno por línea. Las tablas con
+# columnas de nombre raro llevan el de cambio simple, que sube la versión siempre. Deja en las variables de quien la
+# llama «listos» (1: las ventas renuevan solo su grupo) y «calendario» (3: los precios especiales cuentan aparte).
+cvd_sql_disparadores() {
+    local t raros cols q igual otras par ev e nombre guarda cuerpo
+    local -a pares
+    while IFS=$'\t' read -r t raros cols; do
+        [ -n "$t" ] || continue
+        q=${t//\`/\`\`}
+        igual='' otras=''
+        if [ "$raros" = 0 ] && [ -n "$cols" ]; then
+            igual=$(cvd_igual "$(cvd_sin_ignoradas "$t" "$cols")")
+            if [ "$t" = "${CVD_P}stock_available" ] && [ "$CVD_NCUBOS" != 0 ]; then
+                read -ra pares <<< "$cols"
+                for par in "${pares[@]}"; do
+                    case "${par%%:*}" in
+                    quantity | physical_quantity | reserved_quantity) ;;
+                    *) otras+=${otras:+ }$par ;;
+                    esac
+                done
+                if [ "${#pares[@]}" -gt 0 ] && [[ " $cols " == *" quantity:"* ]] && [[ " $cols " == *" id_product:"* ]] &&
+                    [[ " $cols " == *" id_product_attribute:"* ]] && [ -n "$otras" ]; then
+                    otras=$(cvd_igual "$otras")
+                else
+                    otras=''
+                fi
+            fi
+        fi
+        for ev in INSERT UPDATE DELETE; do
+            e=${ev:0:1}
+            e=${e,,}
+            nombre=cvd_${t}_$e
+            if [ ${#nombre} -gt 64 ] || [[ ! "$t" =~ ^[A-Za-z0-9_]+$ ]]; then
+                nombre=cvd_$(printf '%s' "$t" | md5sum | cut -c1-16)_$e
+            fi
+            guarda=''
+            if [ "$t" = "${CVD_P}configuration" ]; then
+                guarda=$(cvd_guarda_config "$ev")
+            elif [ "$t" = "${CVD_P}st_easy_builder_postmeta" ] && [[ " $cols " == *" meta_key:"* ]] &&
+                [[ " $cols " == *" meta_value:"* ]]; then
+                guarda=$(cvd_guarda_constructor "$ev")
+            fi
+            if [ "$ev" = UPDATE ] && [ -n "$otras" ]; then
+                cuerpo=$(cvd_cuerpo_stock "$igual" "$otras")
+            elif [ "$ev" = UPDATE ] && [ -n "$igual" ]; then
+                cuerpo=$(cvd_cuerpo_cambio "$igual" "$guarda")
+            else
+                cuerpo=$(cvd_cuerpo_siempre "$guarda")
+            fi
+            if [ "$t" = "${CVD_P}specific_price" ]; then
+                # La misma escritura bloquea una sola fila y conserva el aviso general de siempre.
+                if [[ "$cuerpo" == *'SET v = v + 1 WHERE'* ]]; then
+                    cuerpo=${cuerpo/SET v = v + 1 WHERE/SET v = v + 1, precios = precios + 1 WHERE}
+                    calendario=$((calendario + 1))
+                fi
+            fi
+            printf 'CREATE OR REPLACE DEFINER=`%s.def`@`localhost` TRIGGER `%s`.`%s` AFTER %s ON `%s`.`%s` FOR EACH ROW %s;;\n' \
+                "$CVD_C" "$CVD_BD" "$nombre" "$ev" "$CVD_BD" "$q" "$cuerpo"
+        done
+        if [ -n "$otras" ]; then
+            listos=1
+        fi
+    done
+}
+
+# Las tablas excluidas no llevan disparador (por si lo tenían de antes, con otra lista). $1: segundos que se espera a que
+# una tabla quede libre.
+cvd_excluidas_sin_disparador() {
+    local ordenes
+    ordenes=$(sql -e "$(cvd_sql_quitar_disparadores "$CVD_BD" "$CVD_C" "AND EVENT_OBJECT_TABLE IN (SELECT tabla FROM \`$CVD_C\`.excluidas)")") ||
+        return 1
+    if [ -n "$ordenes" ]; then
+        printf 'SET SESSION lock_wait_timeout=%s;\n%s\n' "$1" "$ordenes" | sql
+    fi
+}
+
+# Las listas del núcleo (tablas excluidas, claves de configuración y columnas que no renuevan) crecen con cada versión
+# del instalador. En una tienda ya instalada las pone al día «reparar»: entran las tablas nuevas y se cambian solo los
+# disparadores que llevan dentro una lista distinta, sin rehacer los demás ni vaciar la caché. 22/12/2026: una tienda
+# real seguía con las listas del día en que se instaló, y dos módulos nuevos le tiraban toda la caché 2.300 veces al día.
+cvd_listas_al_dia() {
+    local quiere tiene nuevas='' tmp t linea nombre cuerpo especiales puestos filas cambian=0 listos=0 calendario=0
+    local -a lista=()
+    quiere=$({ cvd_excluidas; tr ',' '\n' <<< "${CVD_EXCLUIR:-}"; } | sed "/^\$/d; s/^/$CVD_P/" | LC_ALL=C sort -u)
+    tiene=$(sql -e "SELECT tabla FROM \`$CVD_C\`.excluidas") || return 1
+    tiene=$(LC_ALL=C sort -u <<< "$tiene")
+    # Una tabla que sale de la lista vuelve a vigilarse: necesita sus disparadores y la caché vacía. Eso es rehacerlo todo.
+    if [ -n "$(LC_ALL=C comm -13 <(printf '%s\n' "$quiere") <(printf '%s\n' "$tiene") | sed '/^$/d')" ]; then
+        cvd_bd
+        return
+    fi
+    nuevas=$(LC_ALL=C comm -23 <(printf '%s\n' "$quiere") <(printf '%s\n' "$tiene") | sed '/^$/d')
+    tmp=$(mktemp)
+    # Primero entran en la lista y después pierden sus disparadores: al revés, el vigilante apagaría la caché.
+    if [ -n "$nuevas" ]; then
+        {
+            while IFS= read -r t; do
+                printf "INSERT IGNORE INTO \`%s\`.excluidas VALUES ('%s');\n" "$CVD_C" "$t"
+            done <<< "$nuevas"
+            printf 'DELETE FROM `%s`.columnas WHERE tabla IN (SELECT tabla FROM `%s`.excluidas);\n' "$CVD_C" "$CVD_C"
+        } > "$tmp"
+        if ! sql < "$tmp"; then
+            rm -f "$tmp"
+            return 1
+        fi
+    fi
+    if ! cvd_excluidas_sin_disparador 5; then
+        rm -f "$tmp"
+        return 1
+    fi
+    especiales="'${CVD_P}configuration'"
+    IFS=, read -ra lista <<< "$CVD_COLUMNAS_SIEMPRE,${CVD_IGNORAR_COLUMNAS:-}"
+    for t in "${lista[@]}"; do
+        if [ -n "$t" ]; then
+            especiales+=",'$CVD_P${t%%.*}'"
+        fi
+    done
+    if ! puestos=$(sql --raw -e "SELECT CONCAT(TRIGGER_NAME, ' ', ACTION_STATEMENT) FROM information_schema.TRIGGERS
+                                  WHERE TRIGGER_SCHEMA='$CVD_BD' AND EVENT_OBJECT_TABLE IN ($especiales)") ||
+        ! filas=$(cvd_tablas_columnas "c.TABLE_NAME IN ($especiales) AND c.TABLE_NAME NOT IN (SELECT tabla FROM \`$CVD_C\`.excluidas)"); then
+        rm -f "$tmp"
+        return 1
+    fi
+    {
+        printf 'SET SESSION lock_wait_timeout=5;\nDELIMITER ;;\n'
+        while IFS= read -r linea; do
+            nombre=${linea#* TRIGGER \`"$CVD_BD"\`.\`}
+            nombre=${nombre%%\`*}
+            cuerpo=${linea#* FOR EACH ROW }
+            if [[ $'\n'$puestos$'\n' != *$'\n'"$nombre ${cuerpo%;;}"$'\n'* ]]; then
+                printf '%s\n' "$linea"
+                cambian=$((cambian + 1))
+            fi
+        done < <(cvd_sql_disparadores <<< "$filas")
+        printf 'DELIMITER ;\n'
+    } > "$tmp"
+    # Sin la cuenta que los firma, un disparador nuevo haría fallar cada escritura de la tienda (1449): se asegura antes.
+    if [ "$cambian" != 0 ] && ! { cvd_definidor && sql < "$tmp"; }; then
+        rm -f "$tmp"
+        return 1
+    fi
+    rm -f "$tmp"
+    if [ -n "$nuevas" ] || [ "$cambian" != 0 ]; then
+        bien "cvd «$CVD_N»: listas al día: $(grep -c . <<< "$nuevas" || true) nombres de tabla más que no renuevan la caché y $cambian disparadores cambiados"
+    fi
+}
+
 # Contador, grupos de productos, huella de columnas, lista de excluidas y disparadores. CREATE OR REPLACE: con la tienda
 # en marcha no hay ni un instante en que una tabla se quede sin disparador.
 cvd_bd() {
-    local tmp t ev e nombre q tablas disp mal excl raros cols igual otras cuerpo par listos=0 guarda calendario=0
-    local -a pares extra=()
+    local tmp t filas tablas disp mal excl listos=0 calendario=0
+    local -a extra=()
     tmp=$(mktemp)
     {
         printf 'CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4;\n' "$CVD_C"
@@ -2376,83 +2640,16 @@ HAVING tabla IN (SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SC
         rm -f "$tmp"
         return 1
     fi
-    # Las tablas excluidas no llevan disparador (por si lo tenían de una instalación anterior con otra lista).
-    {
-        printf 'SET SESSION lock_wait_timeout=30;\n'
-        sql -e "$(cvd_sql_quitar_disparadores "$CVD_BD" "$CVD_C" "AND EVENT_OBJECT_TABLE IN (SELECT tabla FROM \`$CVD_C\`.excluidas)")"
-    } > "$tmp"
-    if ! sql < "$tmp"; then
+    # Las columnas, a una variable y no por una tubería: una consulta fallida pasaría por una tienda sin tablas, los
+    # disparadores viejos seguirían puestos y la cuenta de abajo saldría bien.
+    if ! cvd_excluidas_sin_disparador 30 ||
+        ! filas=$(cvd_tablas_columnas "c.TABLE_NAME NOT IN (SELECT tabla FROM \`$CVD_C\`.excluidas)"); then
         rm -f "$tmp"
         return 1
     fi
-    # Cada tabla vigilada con sus columnas («nombre:tipo», en orden) y cuántas tienen un nombre raro: esas tablas
-    # llevan el disparador de cambio simple, que sube la versión siempre.
     {
         printf 'SET SESSION lock_wait_timeout=30;\nDELIMITER ;;\n'
-        while IFS=$'\t' read -r t raros cols; do
-            [ -n "$t" ] || continue
-            q=${t//\`/\`\`}
-            igual='' otras=''
-            if [ "$raros" = 0 ] && [ -n "$cols" ]; then
-                igual=$(cvd_igual "$(cvd_sin_ignoradas "$t" "$cols")")
-                if [ "$t" = "${CVD_P}stock_available" ] && [ "$CVD_NCUBOS" != 0 ]; then
-                    read -ra pares <<< "$cols"
-                    for par in "${pares[@]}"; do
-                        case "${par%%:*}" in
-                        quantity | physical_quantity | reserved_quantity) ;;
-                        *) otras+=${otras:+ }$par ;;
-                        esac
-                    done
-                    if [ "${#pares[@]}" -gt 0 ] && [[ " $cols " == *" quantity:"* ]] && [[ " $cols " == *" id_product:"* ]] &&
-                        [[ " $cols " == *" id_product_attribute:"* ]] && [ -n "$otras" ]; then
-                        otras=$(cvd_igual "$otras")
-                    else
-                        otras=''
-                    fi
-                fi
-            fi
-            for ev in INSERT UPDATE DELETE; do
-                e=${ev:0:1}
-                e=${e,,}
-                nombre=cvd_${t}_$e
-                if [ ${#nombre} -gt 64 ] || [[ ! "$t" =~ ^[A-Za-z0-9_]+$ ]]; then
-                    nombre=cvd_$(printf '%s' "$t" | md5sum | cut -c1-16)_$e
-                fi
-                guarda=''
-                if [ "$t" = "${CVD_P}configuration" ]; then
-                    guarda=$(cvd_guarda_config "$ev")
-                elif [ "$t" = "${CVD_P}st_easy_builder_postmeta" ] && [[ " $cols " == *" meta_key:"* ]] &&
-                    [[ " $cols " == *" meta_value:"* ]]; then
-                    guarda=$(cvd_guarda_constructor "$ev")
-                fi
-                if [ "$ev" = UPDATE ] && [ -n "$otras" ]; then
-                    cuerpo=$(cvd_cuerpo_stock "$igual" "$otras")
-                elif [ "$ev" = UPDATE ] && [ -n "$igual" ]; then
-                    cuerpo=$(cvd_cuerpo_cambio "$igual" "$guarda")
-                else
-                    cuerpo=$(cvd_cuerpo_siempre "$guarda")
-                fi
-                if [ "$t" = "${CVD_P}specific_price" ]; then
-                    # La misma escritura bloquea una sola fila y conserva el aviso general de siempre.
-                    if [[ "$cuerpo" == *'SET v = v + 1 WHERE'* ]]; then
-                        cuerpo=${cuerpo/SET v = v + 1 WHERE/SET v = v + 1, precios = precios + 1 WHERE}
-                        calendario=$((calendario + 1))
-                    fi
-                fi
-                printf 'CREATE OR REPLACE DEFINER=`%s.def`@`localhost` TRIGGER `%s`.`%s` AFTER %s ON `%s`.`%s` FOR EACH ROW %s;;\n' \
-                    "$CVD_C" "$CVD_BD" "$nombre" "$ev" "$CVD_BD" "$q" "$cuerpo"
-            done
-            if [ -n "$otras" ]; then
-                listos=1
-            fi
-        done < <(sql -e "SET SESSION group_concat_max_len = 16777216;
-                         SELECT c.TABLE_NAME, SUM(c.COLUMN_NAME NOT REGEXP '^[A-Za-z0-9_]+\$'),
-                                GROUP_CONCAT(CONCAT(c.COLUMN_NAME, ':', c.DATA_TYPE) ORDER BY c.ORDINAL_POSITION SEPARATOR ' ')
-                           FROM information_schema.COLUMNS c
-                           JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
-                          WHERE c.TABLE_SCHEMA = '$CVD_BD' AND t.TABLE_TYPE = 'BASE TABLE'
-                            AND c.TABLE_NAME NOT IN (SELECT tabla FROM \`$CVD_C\`.excluidas)
-                          GROUP BY c.TABLE_NAME ORDER BY c.TABLE_NAME")
+        cvd_sql_disparadores <<< "$filas"
         printf 'DELIMITER ;\n'
         if [ "$calendario" = 3 ]; then
             printf 'UPDATE `%s`.version SET precios = 0;\n' "$CVD_C"
@@ -2610,6 +2807,12 @@ cvd_paquetes() {
         CVD_OPTIMIZADOR=no
         aviso "Python 3.7 o posterior no responde en $CVD_PYTHON_OPT: no se pone el optimizador de páginas"
     fi
+    # Si Nginx no ha cargado su brotli o al final no hay optimizador, cambia quién comprime las páginas.
+    if [ "$CVD_BR" = 0 ] && cvd_brotli_optimizador; then
+        CVD_BR=3
+    elif [ "$CVD_BR" = 3 ] && ! cvd_brotli_optimizador; then
+        CVD_BR=0
+    fi
     if [ "$CVD_GEO" = 1 ] && [ "$CVD_GEO_PENDIENTE" = 1 ]; then
         if cvd_geo_generar; then
             CVD_GEO_PENDIENTE=0
@@ -2706,6 +2909,9 @@ cvd_portada() {
 }
 
 # Cabecera X-Nginx-Cache de esa portada (vacía si no ha pasado por la caché).
+# ¿Llevan estas cookies la marca de un visitante nuevo? Anónimo, sin carrito y en el idioma de la tienda; con «p» detrás si
+# PrestaShop ya ha decidido su país (cvd-marca.php).
+cvd_marcado() { [[ "$1" =~ (^|\ )cvd_p=[0-9a-f]{16}dp?(;|$) ]]; }
 cvd_cache_de() { cvd_portada "${1:-}" "${2:-}" | sed -n 's/^X-Nginx-Cache: *//Ip' | head -n 1; }
 
 # La portada de la copia compartida no puede llevar cookies: repartiría las de quien la llenó a todos los demás. Si las
@@ -3029,7 +3235,8 @@ cvd_pintar_borde() {
         rm -rf "$t_resp"
     fi
     SUST=([N]="$n" [FECHA]="$(hoy)" [CUBOS]="$CVD_NCUBOS" [IDIOMAS]="$CVD_IDIOMAS" [COOKIES]="$directas"
-        [CARRITO]="$carrito" [CARRITO_JS]="$CVD_OPT/carrito-$n.js" [RESPALDO]="$resp" [CAMPANAS]="${CVD_CAMPANAS:-compartidas}")
+        [CARRITO]="$carrito" [CARRITO_JS]="$CVD_OPT/carrito-$n.js" [RESPALDO]="$resp" [CAMPANAS]="${CVD_CAMPANAS:-compartidas}"
+        [CAMPANAS_PHP]="${CVD_CAMPANAS_PHP:-}")
     BLOQUE=()
     rellenar "$PLANTILLAS/cvd.js" "$js"
     # Con geolocalización solo comparten copia las redes del país de la tienda (la lista, en su fichero), y a PrestaShop
@@ -3046,7 +3253,7 @@ cvd_pintar_borde() {
         [HOST]="$CVD_HOST" [TOPE]="$CVD_TOPE" [LOG_APRENDE]="$log" [OPT_CLAVE]="$CVD_OPT_CLAVE"
         [VALIDEZ_FICHEROS]="$CVD_VALIDEZ_FICHEROS"
         [OPTIMIZADOR_TXT]="$CVD_OPT_TXT" [FUERA]="$fuera"
-        [PAIS_CONF]="$CVD_OPT/pais-$n.conf" [IDIOMA_CONF]="$CVD_OPT/idioma-$n.conf" [CARRITO_CLAVE]="$carrito_clave"
+        [PAIS_NAV]="${CVD_PAIS_NAV:-directo}" [PAIS_CONF]="$CVD_OPT/pais-$n.conf" [IDIOMA_CONF]="$CVD_OPT/idioma-$n.conf" [CARRITO_CLAVE]="$carrito_clave"
         [NO_GUARDAR]="$resp_no_guardar" [CLAVE_ORIGEN]='""' [CLAVE_DIRECTO]='""')
     if [ "${CVD_CREA_ORIGEN:-0}" = 1 ]; then
         SUST[CLAVE_ORIGEN]="\$cvd_${n}_clave"
@@ -3056,7 +3263,7 @@ cvd_pintar_borde() {
     fi
     BLOQUE=([RESPALDO_MAPAS]="$resp_mapas" [RESPALDO_SERVIDOR]="$resp_servidor" [PASAR_PAGINAS]="$pasar"
         [CARRITO_GUION]="$carrito_guion" [RUTAS]="$rutas" [PRIVADAS]="${privadas:-}" [DERIVADAS]="${derivadas:-}"
-        [COD_BR]="$cod_br" [BR_FICHEROS]="$br_f" [BR_PAGINAS]="$br_p" [WEBP_UPSTREAM]="$webp_up"
+        [COD_BR]="$cod_br" [COD_BR_FICHEROS]="${cod_br_f:-}" [BR_FICHEROS]="$br_f" [BR_PAGINAS]="$br_p" [WEBP_UPSTREAM]="$webp_up"
         [WEBP_MAPA]="$webp_mapa" [PRECARGA_REGLAS]="$regla" [PRECARGA_CABECERA]="$cab" [PRECARGA_LIMPIA]="$limpia"
         [PAGINAS]="$CVD_PAGINAS" [GEO_REDES]="$redes" [CABECERAS_COPIA]="$copia_sin" [CABECERAS_AJENAS]="$ajenas"
         [LIMITE_ZONAS]="$lim_zonas" [LIMITE_PAGINAS]="$lim_paginas" [LIMITE_FICHEROS]="$lim_ficheros"
@@ -3064,6 +3271,8 @@ cvd_pintar_borde() {
         [BUSCADOR_MAPA]="$busca_mapa" [BUSCADOR_CABECERA]="$busca_cab"
         [ATRAS_MAPA]="$atras_mapa" [ATRAS_CABECERAS]="$atras_cab")
     SUST[DESTINO_PAGINAS]=$destino
+    # Quién comprime las páginas en brotli: con 1, el optimizador.
+    SUST[BR_OPT]=$([ "${CVD_BR:-0}" != 3 ] || printf 1)
     SUST[NO_ROBOT]=$no_robot
     rellenar "$PLANTILLAS/cvd-prestashop.conf" "$conf"
 }
@@ -3071,7 +3280,7 @@ cvd_pintar_borde() {
 cvd_instalar() {
     local n=$CVD_N pieza env unidad conf conf_o conf_m marca js u_webp u_opt u_cal u_urls t_urls log grupo_log cache_creada r
     local rutas='' privadas='' derivadas=''
-    local estado hit tipos spec cuerpo cod_br='' br_f='' br_p='' webp_up='' webp_mapa='' regla='' cab='' limpia='' marca_linea=''
+    local estado hit tipos spec cuerpo cod_br='' cod_br_f='' br_f='' br_p='' webp_up='' webp_mapa='' regla='' cab='' limpia='' marca_linea=''
     local optimizada modo_marca antes geo_conf geo_huella geo_path='' pais_conf idioma_conf paises idiomas
     local origen_marca='' python3='' cabeceras cod_http cookies lineas u_rep p_rep def='' raros='[%$"\\]'
     cvd_cerrojo "$n"
@@ -3141,6 +3350,7 @@ cvd_instalar() {
     estado_poner "$pieza" CONFIG_IGNORAR "$CVD_CONFIG_IGNORAR"
     estado_poner "$pieza" IGNORAR_COLUMNAS "$CVD_IGNORAR_COLUMNAS"
     estado_poner "$pieza" HOST "$CVD_HOST"
+    estado_poner "$pieza" PROTO "$CVD_PROTO"
     estado_poner "$pieza" BORDE "$CVD_BORDE"
     estado_poner "$pieza" CONTROL "$CVD_CONTROL"
     estado_poner "$pieza" ORIGEN "$CVD_ORIGEN"
@@ -3238,8 +3448,12 @@ cvd_instalar() {
     fi
     # Nginx: el borde con sus compresores, el conversor de imágenes y la precarga, y el servidor de las visitas directas.
     cvd_lineas_rutas
+    # Brotli, al que lo pide; quien manda «br;q=0» lo está rechazando.
     if [ "$CVD_BR" != 0 ]; then
-        cod_br='    "~*(^|[ ,])br($|[ ,;])" br;'
+        cod_br='    "~*(^|[ ,])br(?! *; *q=0([.]0*)?($|[ ,]))($|[ ,;])" br;'
+    fi
+    if [ "$CVD_BR" = 1 ]; then
+        cod_br_f=$cod_br
         tipos='text/css text/plain text/xml text/javascript application/javascript application/x-javascript'
         tipos+=' application/json application/xml image/svg+xml image/x-icon font/ttf font/otf application/vnd.ms-fontobject'
         br_f=$(printf '    %s\n' 'brotli on;' 'brotli_comp_level 11;' 'brotli_min_length 256;' "brotli_types $tipos;")
@@ -3305,7 +3519,8 @@ cvd_instalar() {
             [ORIGEN]="$CVD_ORIGEN" [BORDE]="$CVD_BORDE" [HOST]="$CVD_HOST" [OPTIMIZADOR]="$CVD_OPTIMIZADOR"
             [OPT_IMAGEN]="$CVD_OPT_IMAGEN" [OPT_TRAS]="$([ "$CVD_OPT_TRAS" = si ] && echo 1 || echo 0)"
             [OPT_PROCESOS]="$CVD_OPT_PROCESOS" [OPT_MEMORIA]="$(cvd_opt_memoria "$CVD_OPT_PROCESOS")"
-            [OPT_PRERENDER]="$([ "$CVD_PRECARGA" = prerender ] && echo 1 || echo 0)")
+            [OPT_PRERENDER]="$([ "$CVD_PRECARGA" = prerender ] && echo 1 || echo 0)"
+            [OPT_GUION]="$([ "$CVD_CARRITO" != si ] || printf '%s' "$CVD_OPT/carrito-$n.js")")
         BLOQUE=([CLAVE_ENV]='')
         if [ "$CVD_CREA_ORIGEN" = 1 ]; then
             BLOQUE[CLAVE_ENV]="EnvironmentFile=$ETC_DIR/cvd-$n.clave"
@@ -3337,7 +3552,7 @@ cvd_instalar() {
         cvd_reponer "$geo_huella"
     fi
     if [ "$CVD_BR" != 0 ]; then
-        bien "brotli en páginas, CSS y JS (gzip para los navegadores que no lo admiten)"
+        bien "brotli en $([ "$CVD_BR" = 3 ] && printf 'las páginas, desde el optimizador; CSS y JS, con gzip' || printf 'páginas, CSS y JS') (gzip para los navegadores que no lo admiten)"
     fi
     if [ "$CVD_PREVIO" = 1 ] && [ "$CVD_E_CACHE" != "$CVD_CACHE" ] && [ "$CVD_E_CACHE_CREADA" = 1 ] && [ -d "$CVD_E_CACHE" ]; then
         rm -rf --one-file-system "$CVD_E_CACHE"
@@ -3397,21 +3612,21 @@ cvd_instalar() {
     if tiene mariadb-defaults; then
         def=$(readlink -f "$(op mariadb-defaults)")
     fi
+    if [ "$AQUI" != "$OPT_DIR/instalar" ]; then
+        rm -rf --one-file-system "$OPT_DIR/instalar.nuevo"
+        cp -a "$AQUI" "$OPT_DIR/instalar.nuevo"
+        find "$OPT_DIR/instalar.nuevo" -name __pycache__ -type d -prune -exec rm -rf {} +
+        chown -R root:root "$OPT_DIR/instalar.nuevo"
+        chmod -R go-w "$OPT_DIR/instalar.nuevo"
+        rm -rf --one-file-system "$OPT_DIR/instalar"
+        mv "$OPT_DIR/instalar.nuevo" "$OPT_DIR/instalar"
+    fi
     if [[ "$def" =~ $raros ]]; then
         aviso "la ruta de --mariadb-defaults lleva % \$ \" o \\, que systemd no admite: sin reparación automática de los disparadores"
         if [ "$CVD_GEO" = 1 ]; then
             aviso "sin reparación automática, la lista de redes de $CVD_PAIS_ISO solo se rehace volviendo a instalar"
         fi
     else
-        if [ "$AQUI" != "$OPT_DIR/instalar" ]; then
-            rm -rf --one-file-system "$OPT_DIR/instalar.nuevo"
-            cp -a "$AQUI" "$OPT_DIR/instalar.nuevo"
-            find "$OPT_DIR/instalar.nuevo" -name __pycache__ -type d -prune -exec rm -rf {} +
-            chown -R root:root "$OPT_DIR/instalar.nuevo"
-            chmod -R go-w "$OPT_DIR/instalar.nuevo"
-            rm -rf --one-file-system "$OPT_DIR/instalar"
-            mv "$OPT_DIR/instalar.nuevo" "$OPT_DIR/instalar"
-        fi
         SUST=([N]="$n" [DOC]="$OPT_DIR/instalar/LEEME.md" [INSTALADOR]="$OPT_DIR/instalar" [DEFAULTS]="$def")
         BLOQUE=()
         rellenar "$PLANTILLAS/cvd-disparadores.service" "$u_rep"
@@ -3538,22 +3753,16 @@ cvd_instalar() {
         cabeceras=$(cvd_portada 'PrestaShop-00000000000000000000000000000000=x; ecom_no_cache=1' || true)
         cod_http=$(printf '%s\n' "$cabeceras" | sed -n 's#^HTTP/[0-9.]* \([0-9]*\).*#\1#p' | tail -n 1)
         if [ -z "$cod_http" ] || [[ "$cod_http" =~ ^5 ]]; then
-            if [ "$CVD_MARCA_MODO" = pool ]; then
-                cvd_marca_fuera "$n" "${CVD_MARCA_EN:-$PHP_POOL}" "$PHP_FPM_BIN" "$PHP_SERVICIO" "$marca" ||
-                    cvd_deshacer "con la marca, PrestaShop responde HTTP ${cod_http:-nada} y no he podido quitarla del pool"
-            else
-                cvd_origenes ''
-                nginx_probar_y_recargar || cvd_deshacer "Nginx no acepta el servidor de visitas directas sin la marca (arriba)"
-            fi
+            cvd_marca_retirar "$n" "$marca" "$cod_http"
             aviso "con la marca, PrestaShop responde HTTP ${cod_http:-nada}: se ha quitado y los visitantes con cookie de PrestaShop irán siempre directos (mira el registro de errores de PHP)"
         else
             cvd_marca_segura "$cabeceras"
             # Las cookies que deja la respuesta, como las devolvería el navegador (la última de cada nombre).
             cookies=$(printf '%s\n' "$cabeceras" | sed -n 's/^[Ss]et-[Cc]ookie: *\([^;]*\).*/\1/p' |
                 awk -F= '$1 != "ecom_no_cache" { if (!($1 in v)) o[++k] = $1; v[$1] = $0 } END { for (i = 1; i <= k; i++) printf "%s%s", (i > 1 ? "; " : ""), v[o[i]] }')
-            if [[ "$cookies" =~ (^|\ )cvd_p=[0-9a-f]{16}d(;|$) ]] && [ "$CVD_EN_PAUSA" = 1 ]; then
+            if cvd_marcado "$cookies" && [ "$CVD_EN_PAUSA" = 1 ]; then
                 bien "PrestaShop pone la marca cvd_p a un visitante nuevo (con la caché apagada no se ha probado que después salga de la copia)"
-            elif [[ "$cookies" =~ (^|\ )cvd_p=[0-9a-f]{16}d(;|$) ]]; then
+            elif cvd_marcado "$cookies"; then
                 cvd_cache_de "$cookies" >/dev/null
                 sleep 1
                 hit=$(cvd_cache_de "$cookies")
@@ -3573,6 +3782,11 @@ cvd_instalar() {
     fi
 
     estado_poner "$pieza" INSTALADA "$(hoy)"
+    if cvd_revisar_poner "$n"; then
+        bien "revisión cada 5 minutos (cvd-revisar-$n): si un panel rehace el pool de PHP-FPM y quita la marca, se repone sola"
+    else
+        aviso "no arranca cvd-revisar-$n.timer: si un panel quita la marca del pool de PHP-FPM, las páginas con dirección propia dejarán de guardarse sin que nada lo diga"
+    fi
     echo
     decir "  Falta un paso, en el servidor público de $CVD_HOST (el que tiene el certificado): que lo mande TODO al borde,"
     decir "  páginas, imágenes, CSS y JS (el borde los comprime, convierte las fotos a WebP y le dice al navegador cuánto"
@@ -3597,6 +3811,11 @@ cvd_instalar() {
     decir "          proxy_temp_file_write_size 128k;"
     decir "      }"
     decir ""
+    decir "  Y en ese mismo server, si no están:"
+    decir "    - $(cvd_http2_como)"
+    decir "    - «keepalive_timeout 300s;»: con menos, quien lee una página un rato y pulsa otra encuentra la conexión cerrada y"
+    decir "      espera tres viajes de red en vez de uno (230 ms en vez de 50)."
+    decir ""
     decir "  Si algún fichero va a seguir saliendo del disco, pon en ese dominio «gzip_static off;» (y «brotli_static off;»"
     decir "  si ese módulo está): con ellos Nginx entrega un .gz viejo aunque el fichero haya cambiado."
     decir ""
@@ -3615,6 +3834,11 @@ cvd_instalar() {
         decir ""
         ;;
     esac
+    if [ -d /usr/local/hestia ] && [[ "$CVD_RAIZ" =~ ^/home/([^/]+)/web/([^/]+)/ ]]; then
+        decir "  HestiaCP rehace ese servidor al actualizarse: el cambio va en ficheros propios, que incluye y conserva:"
+        decir "  /home/${BASH_REMATCH[1]}/conf/web/${BASH_REMATCH[2]}/nginx.ssl.conf_cvd (el de https) y nginx.conf_cvd (el de http)."
+        decir ""
+    fi
     decir "  Para volver atrás: deshaz ese cambio y después «optimizar.sh quitar cvd --nombre=$n»."
 }
 
@@ -3757,7 +3981,8 @@ cvd_soltar_puertos() {
 
 cvd_quitar_instancia() {
     local n=$1 c quedan tmp u nginx_ok=0 puertos
-    local -a unidades=("cvd-disparadores-$n.path" "cvd-disparadores-$n.service" "cvd-calentador-$n.service"
+    local -a unidades=("cvd-revisar-$n.timer" "cvd-revisar-$n.service"
+        "cvd-disparadores-$n.path" "cvd-disparadores-$n.service" "cvd-calentador-$n.service"
         "cvd-urls-$n.timer" "cvd-urls-$n.service" "cvd-webp-$n.service" "cvd-optimizador-$n.service"
         "cvd-vigilante-$n.service")
     c=cvd_$n
@@ -3765,6 +3990,8 @@ cvd_quitar_instancia() {
     for u in "${unidades[@]}"; do
         systemctl disable --now --quiet "$u" 2>/dev/null || true
     done
+    cvd_reponer "$CVD_UNIDADES/cvd-revisar-$n.timer"
+    cvd_reponer "$CVD_UNIDADES/cvd-revisar-$n.service"
     cvd_reponer "${E_PATH_REPARAR:-}"
     cvd_reponer "${E_UNIDAD_REPARAR:-}"
     cvd_reponer "${E_UNIDAD:-}"
@@ -3869,7 +4096,7 @@ cvd_quitar_instancia() {
         rm -rf --one-file-system "$E_CACHE"
     fi
     estado_borrar "cvd-$n"
-    rm -f "$ESTADO_DIR/cvd-$n.cerrojo"
+    rm -f "$ESTADO_DIR/cvd-$n.cerrojo" "$ESTADO_DIR/cvd-$n.marca"
     bien "instancia «$n» quitada: la tienda va sin caché, como antes"
 }
 
@@ -3921,6 +4148,29 @@ cvd_mirar_publico() {
     aviso "$bot no recibe la copia en https://$1/ y una persona sí: la regla de la web pública que manda peticiones al borde deja fuera a los robots. Quítales esa exclusión: el borde decide a cuáles da la copia y a cuáles pone tope"
 }
 
+# Lo que enciende HTTP/2 en el Nginx que hay. La directiva es de la 1.25.1; antes iba en cada «listen», y con ella Debian 12 (1.22)
+# y Ubuntu 24.04 (1.24) no aceptan la configuración.
+cvd_http2_como() {
+    local v=${NGINX_V:-}
+    if [ -z "$v" ]; then
+        v=$(nginx -v 2>&1 | sed -n 's#.*nginx/\([0-9.]*\).*#\1#p' || true)
+    fi
+    if [ -n "$v" ] && [ "$(printf '%s\n' "$v" 1.25.1 | sort -V | sed -n 1p)" != 1.25.1 ]; then
+        printf '«http2» en sus líneas «listen … ssl»: «listen 443 ssl http2;» (en Nginx %s no existe «http2 on;»)' "$v"
+    else
+        printf '«http2 on;»'
+    fi
+}
+
+# Con HTTP/1.1 la foto y los estilos esperan a que se abran más conexiones, a tres viajes de red cada una.
+cvd_mirar_http2() { # DOMINIO
+    [[ "$1" =~ ^[A-Za-z0-9.-]+$ ]] || return 0
+    curl -V 2>/dev/null | grep 'HTTP2' >/dev/null || return 0
+    if [ "$(curl -s -o /dev/null --http2 --max-time 10 -w '%{http_version}' "https://$1/robots.txt" 2>/dev/null)" = 1.1 ]; then
+        aviso "https://$1/ no habla HTTP/2. En su server de Nginx (en Plesk, en las directivas adicionales del dominio) pon $(cvd_http2_como)"
+    fi
+}
+
 # Lo que la marca ha visto en 24 horas: visitantes sin cuenta con un grupo de precios que no es «Visitante». El fichero
 # es de la tienda: no se sigue un enlace y solo se enseñan cifras y signos de fecha.
 cvd_mirar_grupos() { # FICHERO
@@ -3932,7 +4182,7 @@ cvd_mirar_grupos() { # FICHERO
 }
 
 cvd_estado() {
-    local n lista
+    local n lista marca pc pt rc rt
     lista=$(cvd_instancias)
     if [ -z "$lista" ]; then
         decir "  no puesto"
@@ -3943,8 +4193,24 @@ cvd_estado() {
         estado_leer "cvd-$n" || continue
         decir "  «$n»: $E_RAIZ (base de datos $E_ESQ), $E_HOST"
         decir "    borde $E_BORDE, control $E_CONTROL, origen $E_ORIGEN$([ "${E_ORIGEN_CREADO:-0}" = 1 ] && printf ' (creado)'), caché $E_CACHE"
-        decir "    marca de visitantes: ${E_MARCA_MODO:-origen}$([ "${E_MARCA_MODO:-}" = pool ] && printf ' (%s)' "${E_POOL:-?}")"
-        decir "    vigilante: $(systemctl is-active "cvd-vigilante-$n.service" 2>/dev/null || true), WebP: $(systemctl is-active "cvd-webp-$n.service" 2>/dev/null || true), optimizador: $(systemctl is-active "cvd-optimizador-$n.service" 2>/dev/null || true), calentador: $(systemctl is-active "cvd-calentador-$n.service" 2>/dev/null || true), lista del catálogo: $(systemctl is-active "cvd-urls-$n.timer" 2>/dev/null || true), reparación automática: $(systemctl is-active "cvd-disparadores-$n.path" 2>/dev/null || true)"
+        marca=${E_MARCA_MODO:-origen}
+        if [ "$marca" = pool ]; then
+            marca+=" (${E_POOL:-?})"
+        fi
+        if [ "${E_MARCA_MODO:-origen}" != no ]; then
+            CVD_N=$n cvd_marca_mirar
+            case $REV_MARCA in
+            si) marca+=', y PHP la carga' ;;
+            no) marca+='. ATENCIÓN: PHP no la carga; las páginas con dirección propia no se guardan' ;;
+            *) marca+="; la portada del origen contesta ${REV_COD:-nada}: no se sabe si PHP la carga" ;;
+            esac
+        fi
+        decir "    marca de visitantes: $marca"
+        if [ -r "${E_LOG:-/nada}" ]; then
+            read -r pc pt rc rt < <(cvd_copias_hora "$E_LOG")
+            decir "    de la copia en la última hora: portada $pc de $pt, el resto de páginas $rc de $rt"
+        fi
+        decir "    vigilante: $(systemctl is-active "cvd-vigilante-$n.service" 2>/dev/null || true), WebP: $(systemctl is-active "cvd-webp-$n.service" 2>/dev/null || true), optimizador: $(systemctl is-active "cvd-optimizador-$n.service" 2>/dev/null || true), calentador: $(systemctl is-active "cvd-calentador-$n.service" 2>/dev/null || true), lista del catálogo: $(systemctl is-active "cvd-urls-$n.timer" 2>/dev/null || true), reparación automática: $(systemctl is-active "cvd-disparadores-$n.path" 2>/dev/null || true), revisión cada 5 minutos: $(systemctl is-active "cvd-revisar-$n.timer" 2>/dev/null || true)"
         if [ "${E_GEO:-0}" = 1 ]; then
             decir "    geolocalización: comparten copia las redes de ${E_PAIS_ISO:-?} ($(grep -c ' 0;$' "${E_GEO_CONF:-/dev/null}" 2>/dev/null || true) líneas en ${E_GEO_CONF:-?}); el resto va directo a PrestaShop"
         fi
@@ -3959,5 +4225,6 @@ cvd_estado() {
         cvd_mirar_grupos "$E_RAIZ/var/logs/cvd-grupo.log"
         decir "    disparadores: $(sql -e "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='$E_ESQ' AND ACTION_STATEMENT LIKE '%\`cvd_$n\`.version%'" 2>/dev/null || printf '?')"
         cvd_mirar_publico "$E_HOST" "${E_CONF:-/dev/null}"
+        cvd_mirar_http2 "$E_HOST"
     done
 }

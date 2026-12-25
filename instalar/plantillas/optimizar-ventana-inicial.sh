@@ -5,8 +5,14 @@
 # red vuelve a estar lista (la red las rehace sin la ventana).
 #   optimizar-ventana-inicial          la pone
 #   optimizar-ventana-inicial quitar   la quita (lo hace el servicio al pararlo)
+#   optimizar-ventana-inicial vigilar  la repone en las rutas que la han perdido (cada 5 minutos,
+#                                      optimizar-ventana-vigilar.timer), si el servicio está puesto
 # Las rutas de IPv6 que anuncia el router (proto ra, con caducidad) se dejan como están: las rehace él solo.
 mal=0
+vistas=''
+if [ "${1:-}" = vigilar ]; then
+    systemctl is-active --quiet optimizar-ventana-inicial || exit 0
+fi
 t=$(mktemp) || exit 1
 for v in 4 6; do
     ip -$v route show default 2>/dev/null > "$t" || continue
@@ -27,7 +33,20 @@ for v in 4 6; do
             ;;
         esac
         # Lo que se va a cambiar, sin la ventana que ya tuviera.
-        r=$(printf '%s\n' "$r" | sed -E 's/ (initcwnd|initrwnd) [0-9]+//g')
+        limpia=$(printf '%s\n' "$r" | sed -E 's/ (initcwnd|initrwnd) [0-9]+//g')
+        if [ "${1:-}" = vigilar ]; then
+            # La red puede dejar la misma ruta dos veces (el DHCP la repone sin borrar la de antes): cuenta la primera,
+            # que es la que usa el núcleo.
+            case "$vistas" in
+            *"|$limpia|"*) continue ;;
+            esac
+            vistas="$vistas|$limpia|"
+            case "$r " in
+            *" initcwnd @VENTANA@ "*) continue ;;
+            esac
+            echo "IPv$v: la red ha rehecho la ruta sin la ventana y se repone: $r"
+        fi
+        r=$limpia
         if [ "${1:-}" = quitar ]; then
             # shellcheck disable=SC2086
             ip -$v route change $r || mal=1
@@ -38,6 +57,7 @@ for v in 4 6; do
     done < "$t"
 done
 rm -f "$t"
+[ "${1:-}" != vigilar ] || exit $mal
 ip route show default
 ip -6 route show default 2>/dev/null
 exit $mal
