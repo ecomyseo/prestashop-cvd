@@ -138,11 +138,20 @@ function version(r) {
 }
 
 function cubo(r) {
+    const d = zona();
     const m = FICHA.exec(r.uri);
-    if (!m) {
-        return '';
+    const grupo = m ? d.get('c' + (Number(m[1]) % CUBOS)) || '' : '';
+    const idiomas = d.get('l') || '';
+    if (!idiomas) {
+        return grupo;
     }
-    return zona().get('c' + (Number(m[1]) % CUBOS)) || '';
+    const prefijo = CON_IDIOMA.exec(r.uri);
+    if (!prefijo) {
+        return grupo + ';l=' + idiomas;
+    }
+    const iso = prefijo[1] + ':';
+    const sello = idiomas.split(',').find((marca) => marca.startsWith(iso));
+    return sello ? grupo + ';l=' + sello : grupo;
 }
 
 // 0: este visitante puede usar la copia compartida. 1: va directo a PrestaShop. 2: puede usarla y, además, el país de su
@@ -205,14 +214,19 @@ function poner(r) {
     }
     const d = zona();
     const antes = d.get('v');
-    // La versión cambia (no es el latido): se apunta la anterior, salvo que ya haya una dentro de su ventana, para que
-    // una racha de cambios seguidos respalde siempre con la de antes de la racha.
-    if (RESPALDO_MS && antes && antes !== v && (!d.get('r') || Date.now() - Number(d.get('rt') || 0) > RESPALDO_MS)) {
-        d.set('r', antes);
-        d.set('rt', String(Date.now()));
-    }
     if (antes !== v) {
         const m = r.args.m || '';
+        const motivos = m.split(',');
+        // Una invalidación comercial o de horario también descarta el respaldo abierto por un cambio anterior.
+        if (motivos.includes('comercial') || motivos.includes('hora') || motivos.includes('inicio')
+            || motivos.includes('tablas') || motivos.includes('centinela')) {
+            d.delete('r');
+            d.delete('rt');
+        } else if (RESPALDO_MS && antes && (!d.get('r') || Date.now() - Number(d.get('rt') || 0) > RESPALDO_MS)) {
+            // Una racha de cambios ordinarios conserva la copia anterior a la racha durante la misma ventana.
+            d.set('r', antes);
+            d.set('rt', String(Date.now()));
+        }
         anotar(d, /^[a-z0-9_,]{1,60}$/.test(m) ? 'general (' + m + ')' : 'general');
     }
     d.set('v', v);
@@ -221,6 +235,13 @@ function poner(r) {
     const f = r.args.f || '';
     if (/^[0-9a-f]{8,32}$/.test(f)) {
         d.set('f', f);
+    }
+    if (r.args.l === '' || /^[a-z]{2,3}(?:-[a-z]{2,5})?:[0-9]{1,20}(?:,[a-z]{2,3}(?:-[a-z]{2,5})?:[0-9]{1,20}){0,127}$/.test(r.args.l || '')) {
+        const idiomas = r.args.l;
+        if (d.get('l') !== idiomas) {
+            d.set('l', idiomas);
+            anotar(d, 'traducciones');
+        }
     }
     d.delete('p');
     r.return(204);
@@ -294,6 +315,7 @@ function estado(r) {
     r.return(200, JSON.stringify({
         version: version(r),
         respaldo: respaldo(r),
+        traducciones: d.get('l') || '',
         guardada: d.get('v') || '',
         latido_ms: t ? Date.now() - t : -1,
         pausa: pausa(d),

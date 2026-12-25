@@ -158,6 +158,21 @@ function pedir(funcion, args) {
 const version = () => cvd.version(peticion({}));
 const estado = () => JSON.parse(pedir('estado', {}).cuerpo);
 
+{
+    pedir('poner', {v: 'catalogo.1', m: 'inicio', l: ''});
+    const global = version();
+    const clave = (uri) => cvd.cubo({uri});
+    const anterior = [clave('/es/fichas/1-lampara.html'), clave('/en/categories'), clave('/busqueda')];
+    pedir('poner', {v: 'catalogo.1', l: 'en:1'});
+    igual('una edición en inglés conserva la versión general', version(), global);
+    igual('la edición en inglés conserva el español', clave('/es/fichas/1-lampara.html'), anterior[0]);
+    igual('la edición cambia la clave del idioma editado', clave('/en/categories') === anterior[1], false);
+    igual('una URL sin idioma usa los contadores de todos', clave('/busqueda') === anterior[2], false);
+    pedir('poner', {v: 'catalogo.1', l: 'NO|valido'});
+    igual('ignora un sello no válido', estado().traducciones, 'en:1');
+    datos.clear();
+}
+
 igual('sin latido no hay versión', version(), '');
 igual('poner contesta', pedir('poner', { v: 'abc.1' }).codigo, 204);
 const puesta = version();

@@ -1045,6 +1045,17 @@ if node:
     r = subprocess.run([node, '-e', guion], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
     if not re.fullmatch(r'ps_view_[0-9]+_[0-9a-z]{1,8} 1797000000 1797000000', r.stdout):
         fallos.append('visitante: el navegador no obtiene un id propio y su sesión (%r %r)' % (r.stdout, r.stderr[:200]))
+    espaciosa = CACHEADA.replace('var gtm_ecommerce_data = [', 'var gtm_ecommerce_data = [\n')
+    espaciosa = espaciosa.replace('"event_id":"', '"event_id": "').replace('"session_id":""', '"session_id": ""')
+    cookie_doble = '_ga_OTRA=GS2.1.s111$o1; _ga_TIENDA=GS2.1.s222$o1'
+    for ajustes, sesion in [('', ''), ('\nvar idgav4 = "G-TIENDA";', '222')]:
+        salida = o.por_visitante(espaciosa.replace('</script>', ajustes + '\n</script>'))
+        body = salida.rsplit('<script type="text/javascript">', 1)[1].rsplit('<', 1)[0]
+        js = 'var document={cookie:"' + cookie_doble + '"};\n' + body + '\n'
+        js += 'process.stdout.write(JSON.stringify([gtm_ecommerce_data[1].event_id, gtm_ecommerce_data[1].ecommerce.session_id, session_id]));'
+        r = subprocess.run([node, '-e', js], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        if r.returncode or 'ps_view_1797618287_95b71d0c' in r.stdout or not r.stdout.endswith(',"%s","%s"]' % (sesion, sesion)):
+            fallos.append('visitante: datos multilínea o cookie de la propiedad configurada incorrectos (%r %r)' % (r.stdout, r.stderr[:200]))
 
 # 22/12/2026: sin el módulo de Nginx, las páginas en brotli las comprime este programa. De punta a punta, con una tienda de
 # mentira detrás: qué sale comprimido, qué lleva dentro el guion del carrito y qué sigue saliendo como antes. En memoria, sin

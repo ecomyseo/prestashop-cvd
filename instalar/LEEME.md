@@ -792,10 +792,14 @@ página sin copia nueva sale de la **copia de la versión anterior** (cabecera `
 PrestaShop. La copia vieja no se guarda con la clave nueva: en cuanto el calentador o un visitante sin copia vieja pida la
 página, se renueva como siempre. Pasada la ventana, o sin latido del vigilante, todo vuelve a ser estricto.
 
-- **Encendido por defecto con 180 s.** Durante esos segundos puede verse un precio, un texto o un «agotado» de hasta
-  esa antigüedad. Entre 120 y 300 s va bien en tiendas con sincronizaciones frecuentes; en una tienda que cambia el
-  precio y exige verlo al instante, utiliza `--respaldo=0` y `--agrupar=0`.
-- Las fichas cuyo **stock** ha cambiado no salen de la copia vieja (llevan la versión de su grupo en la clave).
+- **Encendido por defecto con 180 s para cambios ordinarios.** Los cambios comerciales detectados en el catálogo, el
+  stock que cambia disponibilidad y los límites horarios de precios especiales publican al momento y cierran el respaldo.
+- Las fichas con cambios de **stock** que conservan disponibilidad llevan la versión de su grupo en la clave. Los textos
+  de producto, categoría, fabricante, proveedor y CMS usan el contador del idioma si se edita la misma traducción y su
+  enlace se conserva. Las rutas sin prefijo incluyen los contadores de todos los idiomas. Altas, borrados y cambios de
+  enlace siguen invalidando la versión general.
+- Las páginas de una misma versión comparten la generación durante hasta tres segundos. Una petición que supera esa
+  espera puede continuar hacia el origen.
 - Las peticiones del calentador se saltan el respaldo: siempre piden la versión nueva.
 - Una racha más larga que la ventana pierde el beneficio pasados esos segundos; no se renueva sola en segundo plano.
 - Se cambia volviendo a instalar con la opción (`--respaldo=180`) y se quita con `--respaldo=0`.

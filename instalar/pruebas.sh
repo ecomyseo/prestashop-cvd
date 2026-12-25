@@ -1930,6 +1930,7 @@ prueba_listas_al_dia() (
                 [[ "$o" != *"'$tab'"* ]] || printf '%s\n' "$l"
             done <<< "$columnas"
             ;;
+        *"COLUMN_NAME IN ('comercial', 'traducciones')"*) echo "$contadores" ;;
         *'CONCAT(TRIGGER_NAME'*) cat "$T/puestos" ;;
         *'SELECT tabla FROM'*) cat "$T/excluidas" ;;
         *) echo "consulta que no se esperaba: $o" >> "$T/escrito" ;;
@@ -1945,11 +1946,25 @@ prueba_listas_al_dia() (
         : > "$T/escrito"
         rm -f "$T/falla"
     }
-    listos=0 calendario=0
+    listos=0 calendario=0 contadores=1
     instalada
     [ "$(wc -l < "$T/puestos")" = 6 ] || mal "la prueba no genera los seis disparadores de las dos tablas"
     cvd_listas_al_dia > "$T/salida" || mal "falla con todo al día"
     if [ -s "$T/escrito" ] || [ -s "$T/salida" ]; then mal "con todo al día escribe: $(head -c 300 "$T/escrito" "$T/salida")"; fi
+
+    # Una instalación anterior a los contadores comercial y de traducciones, con columnas que no renuevan en esas tablas: sus
+    # disparadores se cambian sin nombrar lo que su base de datos no tiene. Con las columnas, sí lo nombran.
+    ( CVD_IGNORAR_COLUMNAS=product.date_upd,product_lang.meta_keywords
+      columnas=$'ps_product\t0\tid_product:int price:decimal date_upd:datetime\nps_product_lang\t0\tid_product:int id_lang:int name:varchar meta_keywords:varchar'
+      for contadores in 0 1; do
+          instalada
+          : > "$T/puestos"
+          cvd_listas_al_dia > "$T/salida" || mal "contadores=$contadores: falla"
+          [ "$(grep -c 'CREATE OR REPLACE' "$T/escrito")" = 6 ] || mal "contadores=$contadores: no pone los seis disparadores: $(head -c 400 "$T/escrito")"
+          n=$(grep -cE 'comercial|traducciones|idioma' "$T/escrito" || true)
+          [ "$contadores:$n" = 0:0 ] || [ "$contadores:$n" = 1:4 ] || mal "contadores=$contadores: $n disparadores nombran los contadores nuevos"
+          [ "$(grep -cF 'SET v = v + 1' "$T/escrito")" = 6 ] || mal "contadores=$contadores: algún disparador no sube la versión"
+      done ) || exit 1
 
     # Una tabla que estrena el núcleo.
     instalada

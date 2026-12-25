@@ -2268,6 +2268,27 @@ cvd_cuerpo_cambio() {
         "${guarda:+ AND ($guarda)}" "$CVD_C"
 }
 
+# Solo se aísla una edición del mismo registro en el mismo idioma, con la misma URL. Cambiar el enlace o mover una
+# traducción a otro registro o tienda también puede afectar a las referencias de los demás idiomas.
+cvd_cuerpo_idioma() {
+    local igual=$1 par identidad='' columnas=$2
+    local -a pares
+    read -ra pares <<< "$columnas"
+    for par in "${pares[@]}"; do
+        case "${par%%:*}" in
+            id_* | link_rewrite) identidad+=${identidad:+ }$par ;;
+        esac
+    done
+    printf 'BEGIN DECLARE cvd_local BOOL DEFAULT NULL; DECLARE cvd_g BOOL DEFAULT NULL; '
+    printf 'DECLARE CONTINUE HANDLER FOR 1146, 1054 BEGIN END; '
+    printf 'SET cvd_g = NOT (%s), cvd_local = (%s); ' "$igual" "$(cvd_igual "$identidad")"
+    printf 'IF cvd_g IS NOT FALSE THEN IF cvd_local IS TRUE THEN BEGIN '
+    printf 'DECLARE EXIT HANDLER FOR 1146, 1054 UPDATE `%s`.version SET v = v + 1 WHERE id = CONNECTION_ID() %% 16; ' "$CVD_C"
+    printf 'INSERT INTO `%s`.idioma (id_lang, v) VALUES (NEW.id_lang, 1) ON DUPLICATE KEY UPDATE v = v + 1; ' "$CVD_C"
+    printf 'UPDATE `%s`.version SET traducciones = traducciones + 1 WHERE id = CONNECTION_ID() %% 16; ' "$CVD_C"
+    printf 'END; ELSE UPDATE `%s`.version SET v = v + 1 WHERE id = CONNECTION_ID() %% 16; END IF; END IF; END' "$CVD_C"
+}
+
 # Cuerpo del disparador que sube la versión siempre que se escribe una fila. $1: condición (la de --config-ignorar), o nada.
 cvd_cuerpo_siempre() {
     local guarda=${1:-} sube
@@ -2444,9 +2465,12 @@ cvd_tablas_columnas() {
 # Lee las líneas de cvd_tablas_columnas y escribe los tres disparadores de cada tabla, uno por línea. Las tablas con
 # columnas de nombre raro llevan el de cambio simple, que sube la versión siempre. Deja en las variables de quien la
 # llama «listos» (1: las ventas renuevan solo su grupo) y «calendario» (3: los precios especiales cuentan aparte).
+# $1: 0 en una instalación anterior, sin las columnas de los cambios comerciales y de las traducciones: ahí ningún disparador
+# las nombra, porque no subirían la versión y el cambio no se vería.
 cvd_sql_disparadores() {
-    local t raros cols q igual otras par ev e nombre guarda cuerpo
+    local t raros cols q igual otras par ev e nombre guarda cuerpo aparte=${1:-1} comercial=', comercial = comercial + 1'
     local -a pares
+    [ "$aparte" = 1 ] || comercial=''
     while IFS=$'\t' read -r t raros cols; do
         [ -n "$t" ] || continue
         q=${t//\`/\`\`}
@@ -2490,12 +2514,28 @@ cvd_sql_disparadores() {
             else
                 cuerpo=$(cvd_cuerpo_siempre "$guarda")
             fi
+            if [ "$ev" = UPDATE ] && [ -n "$igual" ] && [ "$aparte" = 1 ] && [[ " $cols " == *" id_lang:"* ]]; then
+                case "${t#"$CVD_P"}" in
+                product_lang | category_lang | manufacturer_lang | supplier_lang | cms_lang | cms_category_lang)
+                    cuerpo=$(cvd_cuerpo_idioma "$igual" "$cols")
+                    ;;
+                esac
+            fi
             if [ "$t" = "${CVD_P}specific_price" ]; then
                 # La misma escritura bloquea una sola fila y conserva el aviso general de siempre.
                 if [[ "$cuerpo" == *'SET v = v + 1 WHERE'* ]]; then
-                    cuerpo=${cuerpo/SET v = v + 1 WHERE/SET v = v + 1, precios = precios + 1 WHERE}
+                    cuerpo=${cuerpo/SET v = v + 1 WHERE/SET v = v + 1, precios = precios + 1$comercial WHERE}
                     calendario=$((calendario + 1))
                 fi
+            else
+                case "${t#"$CVD_P"}" in
+                product | product_shop | product_attribute | product_attribute_shop | stock_available | \
+                    specific_price_rule* | specific_price_priority | cart_rule*)
+                    # El stock que conserva disponibilidad sigue limitado a su grupo. Solo el cambio general que ya emite
+                    # el disparador abre una versión comercial para fichas y listados.
+                    cuerpo=${cuerpo/SET v = v + 1 WHERE/SET v = v + 1$comercial WHERE}
+                    ;;
+                esac
             fi
             printf 'CREATE OR REPLACE DEFINER=`%s.def`@`localhost` TRIGGER `%s`.`%s` AFTER %s ON `%s`.`%s` FOR EACH ROW %s;;\n' \
                 "$CVD_C" "$CVD_BD" "$nombre" "$ev" "$CVD_BD" "$q" "$cuerpo"
@@ -2522,7 +2562,7 @@ cvd_excluidas_sin_disparador() {
 # disparadores que llevan dentro una lista distinta, sin rehacer los demás ni vaciar la caché. 22/12/2026: una tienda
 # real seguía con las listas del día en que se instaló, y dos módulos nuevos le tiraban toda la caché 2.300 veces al día.
 cvd_listas_al_dia() {
-    local quiere tiene nuevas='' tmp t linea nombre cuerpo especiales puestos filas cambian=0 listos=0 calendario=0
+    local quiere tiene nuevas='' tmp t linea nombre cuerpo especiales puestos filas aparte cambian=0 listos=0 calendario=0
     local -a lista=()
     quiere=$({ cvd_excluidas; tr ',' '\n' <<< "${CVD_EXCLUIR:-}"; } | sed "/^\$/d; s/^/$CVD_P/" | LC_ALL=C sort -u)
     tiene=$(sql -e "SELECT tabla FROM \`$CVD_C\`.excluidas") || return 1
@@ -2558,7 +2598,9 @@ cvd_listas_al_dia() {
             especiales+=",'$CVD_P${t%%.*}'"
         fi
     done
-    if ! puestos=$(sql --raw -e "SELECT CONCAT(TRIGGER_NAME, ' ', ACTION_STATEMENT) FROM information_schema.TRIGGERS
+    if ! aparte=$(sql -e "SELECT COUNT(*) = 2 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='$CVD_C' AND TABLE_NAME='version'
+                           AND COLUMN_NAME IN ('comercial', 'traducciones')") ||
+        ! puestos=$(sql --raw -e "SELECT CONCAT(TRIGGER_NAME, ' ', ACTION_STATEMENT) FROM information_schema.TRIGGERS
                                   WHERE TRIGGER_SCHEMA='$CVD_BD' AND EVENT_OBJECT_TABLE IN ($especiales)") ||
         ! filas=$(cvd_tablas_columnas "c.TABLE_NAME IN ($especiales) AND c.TABLE_NAME NOT IN (SELECT tabla FROM \`$CVD_C\`.excluidas)"); then
         rm -f "$tmp"
@@ -2574,7 +2616,7 @@ cvd_listas_al_dia() {
                 printf '%s\n' "$linea"
                 cambian=$((cambian + 1))
             fi
-        done < <(cvd_sql_disparadores <<< "$filas")
+        done < <(cvd_sql_disparadores "$aparte" <<< "$filas")
         printf 'DELIMITER ;\n'
     } > "$tmp"
     # Sin la cuenta que los firma, un disparador nuevo haría fallar cada escritura de la tienda (1449): se asegura antes.
@@ -2600,7 +2642,11 @@ cvd_bd() {
         printf 'ALTER TABLE `%s`.version ADD COLUMN IF NOT EXISTS cubos BIGINT UNSIGNED NOT NULL DEFAULT 0;\n' "$CVD_C"
         # NULL mantiene el modo compatible hasta completar los tres disparadores de precios.
         printf 'ALTER TABLE `%s`.version ADD COLUMN IF NOT EXISTS precios BIGINT UNSIGNED DEFAULT NULL;\n' "$CVD_C"
+        printf 'ALTER TABLE `%s`.version ADD COLUMN IF NOT EXISTS comercial BIGINT UNSIGNED DEFAULT NULL;\n' "$CVD_C"
+        printf 'ALTER TABLE `%s`.version ADD COLUMN IF NOT EXISTS traducciones BIGINT UNSIGNED NOT NULL DEFAULT 0;\n' "$CVD_C"
+        printf 'CREATE TABLE IF NOT EXISTS `%s`.idioma (id_lang INT UNSIGNED NOT NULL PRIMARY KEY, v BIGINT UNSIGNED NOT NULL DEFAULT 0) ENGINE=InnoDB;\n' "$CVD_C"
         printf 'UPDATE `%s`.version SET precios = NULL;\n' "$CVD_C"
+        printf 'UPDATE `%s`.version SET comercial = NULL;\n' "$CVD_C"
         printf 'INSERT IGNORE INTO `%s`.version (id, v) VALUES %s;\n' "$CVD_C" "$(seq -s, -f '(%g,0)' 0 15)"
         if [ "$CVD_NCUBOS" != 0 ]; then
             printf 'CREATE TABLE IF NOT EXISTS `%s`.cubo (id SMALLINT UNSIGNED NOT NULL PRIMARY KEY, v BIGINT UNSIGNED NOT NULL DEFAULT 0) ENGINE=InnoDB;\n' "$CVD_C"
@@ -2654,6 +2700,7 @@ HAVING tabla IN (SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SC
         if [ "$calendario" = 3 ]; then
             printf 'UPDATE `%s`.version SET precios = 0;\n' "$CVD_C"
         fi
+        printf 'UPDATE `%s`.version SET comercial = 0;\n' "$CVD_C"
         printf 'UPDATE `%s`.version SET v = v + 1 WHERE id = 0;\n' "$CVD_C"
     } > "$tmp"
     if ! sql < "$tmp"; then
